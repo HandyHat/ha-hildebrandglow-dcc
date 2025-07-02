@@ -5,6 +5,8 @@
 [![DeepSource](https://deepsource.io/gh/HandyHat/ha-hildebrandglow-dcc.svg/?label=active+issues&show_trend=true&token=gYN6CNb5ApHN5Pry_U-FFSYK)](https://deepsource.io/gh/HandyHat/ha-hildebrandglow-dcc/?ref=repository-badge)
 [!["Buy Me A Coffee"](https://www.buymeacoffee.com/assets/img/custom_images/orange_img.png)](https://www.buymeacoffee.com/HandyHat)
 
+***NOTE:*** as mentioned below this project is abandoned, but has been forked [here](https://github.com/jonandel/ha-hildebrandglow-dcc) and is being activly maintained.
+
 Home Assistant integration for energy consumption data from UK SMETS (Smart) meters using the Hildebrand Glow API.
 
 Abandoned: At the moment, this project should be considered abandoned. I do intend to come back to this project at some point, but issues with my own smart meters along with other priorities have meant I haven't kept up with the many changes from Hildebrand's side and from Home Assistant's side, and so this project really needs a complete rewrite which I don't have the time to complete at the moment. Please do not expect this integration to work.
