@@ -1,9 +1,9 @@
+> [!CAUTION]
+> **THIS IS MY PERSONAL COLLECTON OF PATCHES TO AN PROJECT THAT HAS BEEN ABANDONED UPSTREAM. USE AT YOUR OWN RISK.**
+
 # Hildebrand Glow (DCC) Integration
 
 [![hacs_badge](https://img.shields.io/badge/HACS-Default-orange.svg?style=for-the-badge)](https://github.com/custom-components/hacs)
-[![CodeFactor Grade](https://img.shields.io/codefactor/grade/github/HandyHat/ha-hildebrandglow-dcc?style=for-the-badge)](https://www.codefactor.io/repository/github/handyhat/ha-hildebrandglow-dcc)
-[![DeepSource](https://deepsource.io/gh/HandyHat/ha-hildebrandglow-dcc.svg/?label=active+issues&show_trend=true&token=gYN6CNb5ApHN5Pry_U-FFSYK)](https://deepsource.io/gh/HandyHat/ha-hildebrandglow-dcc/?ref=repository-badge)
-[!["Buy Me A Coffee"](https://www.buymeacoffee.com/assets/img/custom_images/orange_img.png)](https://www.buymeacoffee.com/HandyHat)
 
 Home Assistant integration for energy consumption data from UK SMETS (Smart) meters using the Hildebrand Glow API.
 
@@ -103,7 +103,7 @@ Thanks go to:
 
 - The Hildebrand API [documentation](https://docs.glowmarkt.com/GlowmarktAPIDataRetrievalDocumentationIndividualUserForBright.pdf) and [Swagger UI](https://api.glowmarkt.com/api-docs/v0-1/resourcesys/).
 
-- The [original project](https://github.com/unlobito/ha-hildebrandglow) from which this project is forked.
+- The [original project](https://github.com/unlobito/ha-hildebrandglow) and [prior version from which this project is forked.
 
 - The [Hildebrand-Glow-Python-Library](https://github.com/ghostseven/Hildebrand-Glow-Python-Library), used for understanding the API.
 
