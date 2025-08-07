@@ -103,7 +103,7 @@ Thanks go to:
 
 - The Hildebrand API [documentation](https://docs.glowmarkt.com/GlowmarktAPIDataRetrievalDocumentationIndividualUserForBright.pdf) and [Swagger UI](https://api.glowmarkt.com/api-docs/v0-1/resourcesys/).
 
-- The [original project](https://github.com/unlobito/ha-hildebrandglow) and [prior version from which this project is forked.
+- The [original project](https://github.com/unlobito/ha-hildebrandglow) and [prior version](https://github.com/HandyHat/ha-hildebrandglow-dcc) from which this project is forked.
 
 - The [Hildebrand-Glow-Python-Library](https://github.com/ghostseven/Hildebrand-Glow-Python-Library), used for understanding the API.
 
