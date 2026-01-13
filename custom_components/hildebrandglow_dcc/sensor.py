@@ -1,11 +1,15 @@
 """Platform for sensor integration."""
+
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
+import asyncio
 from collections.abc import Callable
 from datetime import datetime, time, timedelta
 import logging
 
 import requests
+from requests.exceptions import ConnectionError, HTTPError, Timeout
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -19,97 +23,98 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
     DataUpdateCoordinator,
+    UpdateFailed,
 )
+from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN
+from .const import CONF_DAILY_INTERVAL, CONF_TARIFF_INTERVAL, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
-SCAN_INTERVAL = timedelta(minutes=5)
+
+# --- COORDINATOR CLASSES ---
 
 
-async def async_setup_entry(
-    hass: HomeAssistant, entry: ConfigEntry, async_add_entities: Callable
-) -> bool:
-    """Set up the sensor platform."""
-    entities: list = []
-    meters: dict = {}
+class DataCoordinator(DataUpdateCoordinator):
+    """Data update coordinator for daily usage and cost sensors."""
 
-    # Get API object from the config flow
-    glowmarkt = hass.data[DOMAIN][entry.entry_id]
-
-    # Gather all virtual entities on the account
-    virtual_entities: dict = {}
-    try:
-        virtual_entities = await hass.async_add_executor_job(
-            glowmarkt.get_virtual_entities
+    def __init__(self, hass: HomeAssistant, glowmarkt_resource, daily_interval):
+        """Initialize daily data coordinator."""
+        self.resource = glowmarkt_resource
+        super().__init__(
+            hass,
+            _LOGGER,
+            name=f"Daily Data {glowmarkt_resource.classifier}",
+            update_interval=timedelta(minutes=daily_interval),
         )
-        _LOGGER.debug("Successful GET to %svirtualentity", glowmarkt.url)
-    except requests.Timeout as ex:
-        _LOGGER.error("Timeout: %s", ex)
-    except requests.exceptions.ConnectionError as ex:
-        _LOGGER.error("Cannot connect: %s", ex)
-    # Can't use the RuntimeError exception from the library as it's not a subclass of Exception
-    except Exception as ex:  # pylint: disable=broad-except
-        if "Request failed" in str(ex):
-            _LOGGER.error(
-                "Non-200 Status Code. The Glow API may be experiencing issues"
-            )
-        else:
-            _LOGGER.exception("Unexpected exception: %s. Please open an issue", ex)
 
-    for virtual_entity in virtual_entities:
-        # Gather all resources for each virtual entity
-        resources: dict = {}
+    async def _async_update_data(self):
+        """Fetch data from daily usage API endpoint."""
+        _LOGGER.debug(
+            "DataCoordinator updating for resource %s", self.resource.classifier
+        )
         try:
-            resources = await hass.async_add_executor_job(virtual_entity.get_resources)
-            _LOGGER.debug(
-                "Successful GET to %svirtualentity/%s/resources",
-                glowmarkt.url,
-                virtual_entity.id,
-            )
-        except requests.Timeout as ex:
-            _LOGGER.error("Timeout: %s", ex)
-        except requests.exceptions.ConnectionError as ex:
-            _LOGGER.error("Cannot connect: %s", ex)
-        # Can't use the RuntimeError exception from the library as it's not a subclass of Exception
-        except Exception as ex:  # pylint: disable=broad-except
-            if "Request failed" in str(ex):
-                _LOGGER.error(
-                    "Non-200 Status Code. The Glow API may be experiencing issues"
+            value = await daily_data(self.hass, self.resource)
+            # If value is None, do not raise an exception,
+            # which allows the coordinator to keep its previous state.
+            if value is None:
+                return None
+            return value
+        except HTTPError as ex:
+            raise UpdateFailed(
+                f"HTTP Error fetching daily data: {ex}, Status Code: {ex.response.status_code}"
+            ) from ex
+        except Timeout as ex:
+            raise UpdateFailed(f"Timeout fetching daily data: {ex}") from ex
+        except ConnectionError as ex:
+            raise UpdateFailed(f"Connection error fetching daily data: {ex}") from ex
+        except Exception as ex:
+            _LOGGER.exception("Unexpected exception fetching daily data: %s", ex)
+            raise UpdateFailed(f"Unknown error fetching daily data: {ex}") from ex
+
+
+class TariffCoordinator(DataUpdateCoordinator):
+    """Data update coordinator for the tariff sensors."""
+
+    def __init__(self, hass: HomeAssistant, resource, tariff_interval) -> None:
+        """Initialize tariff coordinator."""
+        super().__init__(
+            hass,
+            _LOGGER,
+            name=f"Tariff Data {resource.classifier}",
+            update_interval=timedelta(minutes=tariff_interval),
+        )
+        self.resource = resource
+
+    async def _async_update_data(self):
+        """Fetch data from tariff API endpoint."""
+        _LOGGER.debug(
+            "TariffCoordinator updating for resource %s", self.resource.classifier
+        )
+        try:
+            tariff = await tariff_data(self.hass, self.resource)
+            if tariff is None:
+                # If tariff_data returns None, it means no data was successfully fetched.
+                # Raise UpdateFailed to mark coordinator unavailable and propagate to sensors.
+                raise UpdateFailed(
+                    f"No tariff data received for {self.resource.classifier}"
                 )
-            else:
-                _LOGGER.exception("Unexpected exception: %s. Please open an issue", ex)
+            return tariff
+        except HTTPError as ex:
+            _LOGGER.error(
+                "HTTP Error fetching tariff data for %s: %s, Status Code: %s",
+                self.resource.classifier,
+                ex,
+                ex.response.status_code,
+            )
+            raise UpdateFailed(f"Failed to fetch tariff data: {ex}") from ex
+        except Exception as ex:
+            _LOGGER.exception(
+                "Error fetching tariff data for %s: %s", self.resource.classifier, ex
+            )
+            raise UpdateFailed(f"Failed to fetch tariff data: {ex}") from ex
 
-        # Loop through all resources and create sensors
-        for resource in resources:
-            if resource.classifier in ["electricity.consumption", "gas.consumption"]:
-                usage_sensor = Usage(hass, resource, virtual_entity)
-                entities.append(usage_sensor)
-                # Save the usage sensor as a meter so that the cost sensor can reference it
-                meters[resource.classifier] = usage_sensor
 
-                # Standing and Rate sensors are handled by the coordinator
-                coordinator = TariffCoordinator(hass, resource)
-                standing_sensor = Standing(coordinator, resource, virtual_entity)
-                entities.append(standing_sensor)
-                rate_sensor = Rate(coordinator, resource, virtual_entity)
-                entities.append(rate_sensor)
-
-        # Cost sensors must be created after usage sensors as they reference them as a meter
-        for resource in resources:
-            if resource.classifier == "gas.consumption.cost":
-                cost_sensor = Cost(hass, resource, virtual_entity)
-                cost_sensor.meter = meters["gas.consumption"]
-                entities.append(cost_sensor)
-            elif resource.classifier == "electricity.consumption.cost":
-                cost_sensor = Cost(hass, resource, virtual_entity)
-                cost_sensor.meter = meters["electricity.consumption"]
-                entities.append(cost_sensor)
-
-    # Get data for all entities on initial startup
-    async_add_entities(entities, update_before_add=True)
-
-    return True
+# --- HELPER FUNCTIONS ---
 
 
 def supply_type(resource) -> str:
@@ -125,7 +130,6 @@ def supply_type(resource) -> str:
 def device_name(resource, virtual_entity) -> str:
     """Return device name. Includes name of virtual entity if it exists."""
     supply = supply_type(resource)
-    # First letter of device name should be capitalised
     if virtual_entity.name is not None:
         name = f"{virtual_entity.name} smart {supply} meter"
     else:
@@ -133,79 +137,85 @@ def device_name(resource, virtual_entity) -> str:
     return name
 
 
-async def should_update() -> bool:
-    """Check if time is between 0-5 or 30-35 minutes past the hour."""
-    minutes = datetime.now().minute
-    if (0 <= minutes <= 5) or (30 <= minutes <= 35):
-        return True
-    return False
-
-
 async def daily_data(hass: HomeAssistant, resource) -> float:
-    """Get daily usage from the API."""
-    # If it's before 01:06, we need to fetch yesterday's data
-    # Should only need to be before 00:36 but gas data can be 30 minutes behind electricity data
-    if datetime.now().time() <= time(1, 5):
-        _LOGGER.debug("Fetching yesterday's data")
-        now = datetime.now() - timedelta(days=1)
-    else:
-        now = datetime.now()
-    # Round to the day to set time to 00:00:00
-    t_from = await hass.async_add_executor_job(resource.round, now, "P1D")
-    # Round to the minute
-    t_to = await hass.async_add_executor_job(resource.round, now, "PT1M")
+    """Get Summ for the day from the API."""
+    _LOGGER.debug("Fetching today's data")
+    now = dt_util.utcnow()
+    utc_offset = -int(dt_util.now().utcoffset().total_seconds() / 60)
+    _LOGGER.debug("UTC offset is: %s", utc_offset)
 
-    # Tell Hildebrand to pull latest DCC data
     try:
         await hass.async_add_executor_job(resource.catchup)
         _LOGGER.debug(
             "Successful GET to https://api.glowmarkt.com/api/v0-1/resource/%s/catchup",
             resource.id,
         )
-    except requests.Timeout as ex:
+    except HTTPError as ex:
+        _LOGGER.error("HTTP Error: %s, Status Code: %s", ex, ex.response.status_code)
+    except Timeout as ex:
         _LOGGER.error("Timeout: %s", ex)
-    except requests.exceptions.ConnectionError as ex:
+    except ConnectionError as ex:
         _LOGGER.error("Cannot connect: %s", ex)
-    # Can't use the RuntimeError exception from the library as it's not a subclass of Exception
     except Exception as ex:  # pylint: disable=broad-except
-        if "Request failed" in str(ex):
-            _LOGGER.warning(
-                "Non-200 Status Code. The Glow API may be experiencing issues"
-            )
-        else:
-            _LOGGER.exception("Unexpected exception: %s. Please open an issue", ex)
+        _LOGGER.exception("Unexpected exception: %s. Please open an issue", ex)
+    t_from = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(
+        minutes=utc_offset
+    )
+    t_to = now.replace(second=0, microsecond=0)
 
     try:
         _LOGGER.debug(
-            "Get readings from %s to %s for %s", t_from, t_to, resource.classifier
+            "Get readings from %s to %s for %s when now= %s",
+            t_from,
+            t_to,
+            resource.classifier,
+            now,
         )
         readings = await hass.async_add_executor_job(
-            resource.get_readings, t_from, t_to, "P1D", "sum", True
+            resource.get_readings, t_from, t_to, "P1D", "sum", utc_offset
         )
         _LOGGER.debug("Successfully got daily usage for resource id %s", resource.id)
         _LOGGER.debug(
             "Readings for %s has %s entries", resource.classifier, len(readings)
         )
-        v = readings[0][1].value
-        if len(readings) > 1:
-            v += readings[1][1].value
-        return v
-    except requests.Timeout as ex:
-        _LOGGER.error("Timeout: %s", ex)
-    except requests.exceptions.ConnectionError as ex:
-        _LOGGER.error("Cannot connect: %s", ex)
-    # Can't use the RuntimeError exception from the library as it's not a subclass of Exception
-    except Exception as ex:  # pylint: disable=broad-except
-        if "Request failed" in str(ex):
-            _LOGGER.warning(
-                "Non-200 Status Code. The Glow API may be experiencing issues"
-            )
+        if not readings:
+            _LOGGER.debug("nothing returned")
         else:
-            _LOGGER.exception("Unexpected exception: %s. Please open an issue", ex)
-    return None
+            v = readings[0][1].value
+            _LOGGER.debug(
+                "%s First reading %s at %s",
+                resource.classifier,
+                readings[0][0],
+                readings[0][1].value,
+            )
+            if len(readings) > 1:
+                v += readings[1][1].value
+                _LOGGER.debug(
+                    "%s Second reading %s at %s",
+                    resource.classifier,
+                    readings[1][0],
+                    readings[1][1].value,
+                )
+            return v
+    except HTTPError as ex:
+        _LOGGER.error(
+            "HTTP Error fetching daily data: %s, Status Code: %s",
+            ex,
+            ex.response.status_code,
+        )
+        return None
+    except Timeout as ex:
+        _LOGGER.error("Timeout: %s", ex)
+        return None
+    except ConnectionError as ex:
+        _LOGGER.error("Cannot connect: %s", ex)
+        return None
+    except Exception as ex:
+        _LOGGER.exception("Unexpected exception: %s. Please open an issue", ex)
+        return None
 
 
-async def tariff_data(hass: HomeAssistant, resource) -> float:
+async def tariff_data(hass: HomeAssistant, resource):
     """Get tariff data from the API."""
     try:
         tariff = await hass.async_add_executor_job(resource.get_tariff)
@@ -221,22 +231,88 @@ async def tariff_data(hass: HomeAssistant, resource) -> float:
             supply,
             resource.id,
         )
-    except requests.Timeout as ex:
-        _LOGGER.error("Timeout: %s", ex)
-    except requests.exceptions.ConnectionError as ex:
-        _LOGGER.error("Cannot connect: %s", ex)
-    # Can't use the RuntimeError exception from the library as it's not a subclass of Exception
-    except Exception as ex:  # pylint: disable=broad-except
-        if "Request failed" in str(ex):
-            _LOGGER.warning(
-                "Non-200 Status Code. The Glow API may be experiencing issues"
-            )
-        else:
-            _LOGGER.exception("Unexpected exception: %s. Please open an issue", ex)
-    return None
+        return None
+    except HTTPError as ex:
+        _LOGGER.error(
+            "HTTP Error fetching tariff data for %s: %s, Status Code: %s",
+            resource.classifier,
+            ex,
+            ex.response.status_code,
+        )
+        return None
+    except Timeout as ex:
+        _LOGGER.error(
+            "Timeout fetching tariff data for %s: %s", resource.classifier, ex
+        )
+        return None
+    except ConnectionError as ex:
+        _LOGGER.error(
+            "Connection error fetching tariff data for %s: %s", resource.classifier, ex
+        )
+        return None
+    except Exception as ex:
+        _LOGGER.exception(
+            "Unexpected exception fetching tariff data for %s: %s. Please open an issue",
+            resource.classifier,
+            ex,
+        )
+        return None
 
 
-class Usage(SensorEntity):
+async def _delayed_first_refresh(coordinator: DataUpdateCoordinator, delay: int = 5):
+    """Perform first refresh after a delay."""
+    _LOGGER.debug(
+        "Scheduling delayed first refresh for %s in %d seconds", coordinator.name, delay
+    )
+    await asyncio.sleep(delay)
+    await coordinator.async_request_refresh()
+    _LOGGER.debug("Completed delayed first refresh for %s", coordinator.name)
+
+
+# --- SENSOR BASE CLASS ---
+
+
+class GlowDCCSensor(CoordinatorEntity, SensorEntity, ABC):
+    """Base class for Hildebrand Glow DCC sensors."""
+
+    def __init__(
+        self, coordinator: DataUpdateCoordinator, resource, virtual_entity
+    ) -> None:
+        super().__init__(coordinator)
+        self.resource = resource
+        self.virtual_entity = virtual_entity
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        """Return device information."""
+        identifier_resource = self.resource
+        if hasattr(self, "meter") and self.meter is not None:
+            identifier_resource = self.meter.resource
+
+        return DeviceInfo(
+            identifiers={(DOMAIN, identifier_resource.id)},
+            manufacturer="Hildebrand",
+            model="Glow (DCC)",
+            name=device_name(identifier_resource, self.virtual_entity),
+        )
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Handle updated data from the coordinator."""
+        if self.coordinator.data is not None:
+            self._update_native_value(self.coordinator.data)
+        self.async_write_ha_state()
+
+    @abstractmethod
+    def _update_native_value(self, data):
+        """Abstract method to set the native value based on coordinator data."""
+        pass
+
+
+# --- SENSOR CLASSES ---
+
+
+class Usage(GlowDCCSensor):
     """Sensor object for daily usage."""
 
     _attr_device_class = SensorDeviceClass.ENERGY
@@ -245,150 +321,70 @@ class Usage(SensorEntity):
     _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
     _attr_state_class = SensorStateClass.TOTAL_INCREASING
 
-    def __init__(self, hass: HomeAssistant, resource, virtual_entity) -> None:
+    def __init__(
+        self, coordinator: DataUpdateCoordinator, resource, virtual_entity
+    ) -> None:
         """Initialize the sensor."""
-        self._attr_unique_id = resource.id
-
-        self.hass = hass
-        self.initialised = False
-        self.resource = resource
-        self.virtual_entity = virtual_entity
-
-    @property
-    def device_info(self) -> DeviceInfo:
-        """Return device information."""
-        return DeviceInfo(
-            identifiers={(DOMAIN, self.resource.id)},
-            manufacturer="Hildebrand",
-            model="Glow (DCC)",
-            name=device_name(self.resource, self.virtual_entity),
-        )
+        super().__init__(coordinator, resource, virtual_entity)
+        self._attr_unique_id = f"{resource.id}_usage_today"
+        _LOGGER.debug("Created Usage sensor with unique_id: %s", self._attr_unique_id)
 
     @property
     def icon(self) -> str | None:
         """Icon to use in the frontend."""
-        # Only the gas usage sensor needs an icon as the others inherit from their device class
         if self.resource.classifier == "gas.consumption":
             return "mdi:fire"
+        return None
 
-    async def async_update(self) -> None:
-        """Fetch new data for the sensor."""
-        # Get data on initial startup
-        if not self.initialised:
-            value = await daily_data(self.hass, self.resource)
-            if value:
-                self._attr_native_value = round(value, 2)
-                self.initialised = True
-        else:
-            # Only update the sensor if it's between 0-5 or 30-35 minutes past the hour
-            if await should_update():
-                value = await daily_data(self.hass, self.resource)
-                if value:
-                    self._attr_native_value = round(value, 2)
+    @callback
+    def _update_native_value(self, data: float) -> None:
+        """Set the native value for usage sensor from coordinator data."""
+        self._attr_native_value = round(data, 2)
 
 
-class Cost(SensorEntity):
+class Cost(GlowDCCSensor):
     """Sensor usage for daily cost."""
 
     _attr_device_class = SensorDeviceClass.MONETARY
     _attr_has_entity_name = True
     _attr_name = "Cost (today)"
     _attr_native_unit_of_measurement = "GBP"
-    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+    _attr_state_class = SensorStateClass.TOTAL
 
-    def __init__(self, hass: HomeAssistant, resource, virtual_entity) -> None:
+    def __init__(
+        self, coordinator: DataUpdateCoordinator, resource, virtual_entity
+    ) -> None:
         """Initialize the sensor."""
-        self._attr_unique_id = resource.id
-
-        self.hass = hass
-        self.initialised = False
+        super().__init__(coordinator, resource, virtual_entity)
         self.meter = None
-        self.resource = resource
-        self.virtual_entity = virtual_entity
+        self._attr_unique_id = f"{resource.id}_cost_today"
+        _LOGGER.debug("Created Cost sensor with unique_id: %s", self._attr_unique_id)
 
-    @property
-    def device_info(self) -> DeviceInfo:
-        """Return device information."""
-        return DeviceInfo(
-            # Get the identifier from the meter so that the cost sensors have the same device
-            identifiers={(DOMAIN, self.meter.resource.id)},
-            manufacturer="Hildebrand",
-            model="Glow (DCC)",
-            name=device_name(self.resource, self.virtual_entity),
-        )
-
-    async def async_update(self) -> None:
-        """Fetch new data for the sensor."""
-        if not self.initialised:
-            value = await daily_data(self.hass, self.resource)
-            if value:
-                self._attr_native_value = round(value / 100, 2)
-                self.initialised = True
-        else:
-            # Only update the sensor if it's between 0-5 or 30-35 minutes past the hour
-            if await should_update():
-                value = await daily_data(self.hass, self.resource)
-                if value:
-                    self._attr_native_value = round(value / 100, 2)
-
-
-class TariffCoordinator(DataUpdateCoordinator):
-    """Data update coordinator for the tariff sensors."""
-
-    def __init__(self, hass: HomeAssistant, resource) -> None:
-        """Initialize tariff coordinator."""
-        super().__init__(
-            hass,
-            _LOGGER,
-            # Name of the data. For logging purposes.
-            name="tariff",
-            # Polling interval. Will only be polled if there are subscribers.
-            update_interval=timedelta(minutes=5),
-        )
-
-        self.rate_initialised = False
-        self.standing_initialised = False
-        self.resource = resource
-
-    async def _async_update_data(self):
-        """Fetch data from tariff API endpoint."""
-        # This needs 2 loops to ensure both the rate and the standing sensors get initial values
-        if not self.standing_initialised:
-            if not self.rate_initialised:
-                self.rate_initialised = True
-                return await tariff_data(self.hass, self.resource)
-            self.standing_initialised = True
-            return await tariff_data(self.hass, self.resource)
-        # Only poll when updated data might be available
-        if await should_update():
-            tariff = await tariff_data(self.hass, self.resource)
-            return tariff
+    @callback
+    def _update_native_value(self, data: float) -> None:
+        """Set the native value for cost sensor from coordinator data."""
+        self._attr_native_value = round(data / 100, 2)
 
 
 class Standing(CoordinatorEntity, SensorEntity):
-    """An entity using CoordinatorEntity.
-
-    The CoordinatorEntity class provides:
-      should_poll
-      async_update
-      async_added_to_hass
-      available
-
-    """
+    """An entity using CoordinatorEntity."""
 
     _attr_device_class = SensorDeviceClass.MONETARY
     _attr_has_entity_name = True
     _attr_name = "Standing charge"
     _attr_native_unit_of_measurement = "GBP"
-    _attr_entity_registry_enabled_default = (
-        False  # Don't enable by default as less commonly used
-    )
+    _attr_entity_registry_enabled_default = False
 
-    def __init__(self, coordinator, resource, virtual_entity) -> None:
+    def __init__(
+        self, coordinator: DataUpdateCoordinator, resource, virtual_entity
+    ) -> None:
         """Pass coordinator to CoordinatorEntity."""
         super().__init__(coordinator)
 
-        self._attr_unique_id = resource.id + "-tariff"
+        self._attr_unique_id = f"{resource.id}_standing_charge"
+        _LOGGER.debug(
+            "Created Standing sensor with unique_id: %s", self._attr_unique_id
+        )
 
         self.resource = resource
         self.virtual_entity = virtual_entity
@@ -415,32 +411,23 @@ class Standing(CoordinatorEntity, SensorEntity):
 
 
 class Rate(CoordinatorEntity, SensorEntity):
-    """An entity using CoordinatorEntity.
-
-    The CoordinatorEntity class provides:
-      should_poll
-      async_update
-      async_added_to_hass
-      available
-
-    """
+    """An entity using CoordinatorEntity."""
 
     _attr_device_class = None
     _attr_has_entity_name = True
-    _attr_icon = (
-        "mdi:cash-multiple"  # Need to provide an icon as doesn't have a device class
-    )
+    _attr_icon = "mdi:cash-multiple"
     _attr_name = "Rate"
     _attr_native_unit_of_measurement = "GBP/kWh"
-    _attr_entity_registry_enabled_default = (
-        False  # Don't enable by default as less commonly used
-    )
+    _attr_entity_registry_enabled_default = False
 
-    def __init__(self, coordinator, resource, virtual_entity) -> None:
+    def __init__(
+        self, coordinator: DataUpdateCoordinator, resource, virtual_entity
+    ) -> None:
         """Pass coordinator to CoordinatorEntity."""
         super().__init__(coordinator)
 
-        self._attr_unique_id = resource.id + "-rate"
+        self._attr_unique_id = f"{resource.id}_rate"
+        _LOGGER.debug("Created Rate sensor with unique_id: %s", self._attr_unique_id)
 
         self.resource = resource
         self.virtual_entity = virtual_entity
@@ -462,3 +449,162 @@ class Rate(CoordinatorEntity, SensorEntity):
             model="Glow (DCC)",
             name=device_name(self.resource, self.virtual_entity),
         )
+
+
+# --- ASYNC SETUP ENTRY FUNCTION ---
+
+
+async def async_setup_entry(
+    hass: HomeAssistant, entry: ConfigEntry, async_add_entities: Callable
+) -> bool:
+    """Set up the sensor platform."""
+    _LOGGER.debug("Starting async_setup_entry in sensor platform.")
+    entities: list = []
+    meters: dict = {}
+    daily_coordinators: dict[str, DataCoordinator] = {}
+    tariff_coordinators: dict[str, TariffCoordinator] = {}
+
+    glowmarkt = hass.data[DOMAIN][entry.entry_id]["client"]
+    # Get the daily and tariff intervals from the stored data, with a fallback default.
+    daily_interval = hass.data[DOMAIN][entry.entry_id].get(CONF_DAILY_INTERVAL, 15)
+    tariff_interval = hass.data[DOMAIN][entry.entry_id].get(CONF_TARIFF_INTERVAL, 60)
+
+    virtual_entities: dict = {}
+    try:
+        _LOGGER.debug("Fetching virtual entities from API...")
+        virtual_entities = await hass.async_add_executor_job(
+            glowmarkt.get_virtual_entities
+        )
+        _LOGGER.debug("Successful GET to %svirtualentity", glowmarkt.url)
+    except HTTPError as ex:
+        _LOGGER.error(
+            "HTTP Error fetching virtual entities: Status Code %s - %s",
+            ex.response.status_code,
+            ex,
+        )
+        return False
+    except (Timeout, ConnectionError) as ex:
+        _LOGGER.error("Failed to get virtual entities: %s", ex)
+        return False
+    except Exception as ex:
+        _LOGGER.exception("Unexpected exception: %s. Please open an issue", ex)
+        return False
+
+    for virtual_entity in virtual_entities:
+        _LOGGER.debug("Found virtual entity: %s", virtual_entity.name)
+        resources: dict = {}
+        try:
+            _LOGGER.debug(
+                "Fetching resources for virtual entity %s...", virtual_entity.name
+            )
+            resources = await hass.async_add_executor_job(virtual_entity.get_resources)
+            _LOGGER.debug(
+                "Successful GET to %svirtualentity/%s/resources",
+                glowmarkt.url,
+                virtual_entity.id,
+            )
+        except HTTPError as ex:
+            _LOGGER.error(
+                "HTTP Error fetching resources for %s: Status Code %s - %s",
+                virtual_entity.name,
+                ex.response.status_code,
+                ex,
+            )
+            continue
+        except (Timeout, ConnectionError) as ex:
+            _LOGGER.error("Failed to get resources: %s", ex)
+            continue
+        except Exception as ex:
+            _LOGGER.exception("Unexpected exception: %s. Please open an issue", ex)
+            continue
+
+        for resource in resources:
+            _LOGGER.debug(
+                "Processing resource with classifier: %s", resource.classifier
+            )
+            if resource.classifier in ["electricity.consumption", "gas.consumption"]:
+                coordinator_key = f"{virtual_entity.id}_{resource.classifier}"
+                if coordinator_key not in daily_coordinators:
+                    daily_coordinators[coordinator_key] = DataCoordinator(
+                        hass, resource, daily_interval
+                    )
+                    # Schedule delayed first refresh instead of immediate call
+                    hass.async_create_task(
+                        _delayed_first_refresh(daily_coordinators[coordinator_key], 5)
+                    )
+
+                usage_sensor = Usage(
+                    daily_coordinators[coordinator_key], resource, virtual_entity
+                )
+                entities.append(usage_sensor)
+                meters[resource.classifier] = usage_sensor
+                _LOGGER.debug(
+                    "Added Usage sensor to list for entity %s", resource.classifier
+                )
+
+                if coordinator_key not in tariff_coordinators:
+                    tariff_coordinators[coordinator_key] = TariffCoordinator(
+                        hass, resource, tariff_interval
+                    )
+                    # Schedule delayed first refresh instead of immediate call
+                    hass.async_create_task(
+                        _delayed_first_refresh(tariff_coordinators[coordinator_key], 5)
+                    )
+
+                standing_sensor = Standing(
+                    tariff_coordinators[coordinator_key], resource, virtual_entity
+                )
+                entities.append(standing_sensor)
+                _LOGGER.debug(
+                    "Added Standing sensor to list for entity %s", resource.classifier
+                )
+
+                rate_sensor = Rate(
+                    tariff_coordinators[coordinator_key], resource, virtual_entity
+                )
+                entities.append(rate_sensor)
+                _LOGGER.debug(
+                    "Added Rate sensor to list for entity %s", resource.classifier
+                )
+
+        for resource in resources:
+            if resource.classifier == "gas.consumption.cost":
+                coordinator_key = f"{virtual_entity.id}_{resource.classifier}"
+                if coordinator_key not in daily_coordinators:
+                    daily_coordinators[coordinator_key] = DataCoordinator(
+                        hass, resource, daily_interval
+                    )
+                    # Schedule delayed first refresh instead of immediate call
+                    hass.async_create_task(
+                        _delayed_first_refresh(daily_coordinators[coordinator_key], 5)
+                    )
+
+                cost_sensor = Cost(
+                    daily_coordinators[coordinator_key], resource, virtual_entity
+                )
+                cost_sensor.meter = meters["gas.consumption"]
+                entities.append(cost_sensor)
+                _LOGGER.debug("Added Gas Cost sensor to list.")
+            elif resource.classifier == "electricity.consumption.cost":
+                coordinator_key = f"{virtual_entity.id}_{resource.classifier}"
+                if coordinator_key not in daily_coordinators:
+                    daily_coordinators[coordinator_key] = DataCoordinator(
+                        hass, resource, daily_interval
+                    )
+                    # Schedule delayed first refresh instead of immediate call
+                    hass.async_create_task(
+                        _delayed_first_refresh(daily_coordinators[coordinator_key], 5)
+                    )
+
+                cost_sensor = Cost(
+                    daily_coordinators[coordinator_key], resource, virtual_entity
+                )
+                cost_sensor.meter = meters["electricity.consumption"]
+                entities.append(cost_sensor)
+                _LOGGER.debug("Added Electricity Cost sensor to list.")
+
+    _LOGGER.debug("Calling async_add_entities with %s entities", len(entities))
+    async_add_entities(entities)
+    _LOGGER.debug("async_add_entities call completed.")
+
+    return True

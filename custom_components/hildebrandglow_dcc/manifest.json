@@ -2,15 +2,15 @@
   "domain": "hildebrandglow_dcc",
   "name": "Hildebrand Glow (DCC)",
   "codeowners": [
-    "@HandyHat"
+    "@JonandEl"
   ],
   "config_flow": true,
-  "documentation": "https://github.com/HandyHat/ha-hildebrandglow-dcc",
+  "documentation": "https://github.com/jonandel/ha-hildebrandglow-dcc",
   "integration_type": "hub",
   "iot_class": "cloud_polling",
-  "issue_tracker": "https://github.com/HandyHat/ha-hildebrandglow-dcc/issues",
+  "issue_tracker": "https://github.com/jonandel/ha-hildebrandglow-dcc/issues",
   "requirements": [
-    "pyglowmarkt==0.5.5"
+    "pyglowmarkt==0.5.6"
   ],
-  "version": "1.0.3"
+  "version": "1.4.1"
 }
