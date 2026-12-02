@@ -61,7 +61,7 @@
         },
         "data_description": {
           "mqtt_enabled": "Requires Home Assistant's MQTT integration, connected to the broker your Glow hardware publishes to.",
-          "mqtt_topic_prefix": "The prefix the hardware publishes under. The default is glow, giving topics such as glow/<device ID>/SENSOR/electricitymeter."
+          "mqtt_topic_prefix": "The prefix the hardware publishes under. The default is glow, giving topics such as glow/DEVICE_ID/SENSOR/electricitymeter."
         }
       }
     }

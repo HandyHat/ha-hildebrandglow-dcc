@@ -1,13 +1,9 @@
 catchup:
   target:
-    device:
-      integration: hildebrandglow_dcc
     entity:
       integration: hildebrandglow_dcc
 
 clear_cache:
   target:
-    device:
-      integration: hildebrandglow_dcc
     entity:
       integration: hildebrandglow_dcc
