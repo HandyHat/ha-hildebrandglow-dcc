@@ -4,6 +4,9 @@
   "after_dependencies": [
     "mqtt"
   ],
+  "categories": [
+    "energy.meters_monitoring"
+  ],
   "codeowners": [
     "@raymondjstone"
   ],
