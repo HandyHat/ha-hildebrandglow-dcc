@@ -6,11 +6,12 @@ documented at
 https://docs.glowmarkt.com/GlowmarktAPIDataRetrievalDocumentationIndividualUserForBright.pdf
 and https://api.glowmarkt.com/api-docs/v0-1/resourcesys/.
 """
+
 from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 import logging
 from typing import Any
 
@@ -130,7 +131,7 @@ def _utc_string(when: datetime) -> str:
     Naive datetimes are assumed to be in the local timezone, matching the
     values the sensors build from datetime.now().
     """
-    return when.astimezone(timezone.utc).replace(tzinfo=None).isoformat()
+    return when.astimezone(UTC).replace(tzinfo=None).isoformat()
 
 
 def _parse_single_reading(payload: Any) -> CurrentReading | None:
@@ -146,7 +147,7 @@ def _parse_single_reading(payload: Any) -> CurrentReading | None:
     if not isinstance(entry, (list, tuple)) or len(entry) < 2 or entry[1] is None:
         return None
     return CurrentReading(
-        timestamp=datetime.fromtimestamp(entry[0], tz=timezone.utc).astimezone(),
+        timestamp=datetime.fromtimestamp(entry[0], tz=UTC).astimezone(),
         value=entry[1],
         units=payload.get("units"),
     )
@@ -174,7 +175,7 @@ def _parse_iso_datetime(value: Any) -> datetime | None:
     except ValueError:
         return None
     if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
+        when = when.replace(tzinfo=UTC)
     return when.astimezone()
 
 
@@ -225,7 +226,7 @@ class GlowApiClient:
         self._username = username
         self._password = password
         self._token: str | None = None
-        self._token_expiry = datetime.min.replace(tzinfo=timezone.utc)
+        self._token_expiry = datetime.min.replace(tzinfo=UTC)
         self._auth_lock = asyncio.Lock()
 
     async def authenticate(self) -> None:
@@ -236,7 +237,7 @@ class GlowApiClient:
     async def _authenticate(self) -> None:
         """Fetch a new JWT token. Caller must hold the auth lock."""
         try:
-            resp = await self._session.post(
+            async with self._session.post(
                 f"{BASE_URL}auth",
                 headers={
                     "Content-Type": "application/json",
@@ -244,29 +245,34 @@ class GlowApiClient:
                 },
                 json={"username": self._username, "password": self._password},
                 timeout=REQUEST_TIMEOUT,
-            )
+            ) as resp:
+                if resp.status in (401, 403):
+                    raise GlowAuthError("Authentication failed")
+                if resp.status != 200:
+                    raise GlowApiError(
+                        f"Authentication returned status {resp.status}",
+                        status=resp.status,
+                    )
+                try:
+                    data = await resp.json(content_type=None)
+                except ValueError as ex:
+                    raise GlowApiError(
+                        "Authentication returned a body that is not JSON"
+                    ) from ex
         except TimeoutError as ex:
             raise GlowTimeoutError("Timeout during authentication") from ex
         except aiohttp.ClientError as ex:
             raise GlowConnectionError(f"Cannot connect: {ex}") from ex
 
-        if resp.status in (401, 403):
-            raise GlowAuthError("Authentication failed")
-        if resp.status != 200:
-            raise GlowApiError(f"Authentication returned status {resp.status}")
-
-        data = await resp.json()
-        if not data.get("valid") or "token" not in data:
+        if not isinstance(data, dict) or not data.get("valid") or "token" not in data:
             raise GlowAuthError("Expected an authentication token")
 
         self._token = data["token"]
         exp = data.get("exp")
         if exp:
-            self._token_expiry = datetime.fromtimestamp(exp, tz=timezone.utc)
+            self._token_expiry = datetime.fromtimestamp(exp, tz=UTC)
         else:
-            self._token_expiry = (
-                datetime.now(timezone.utc) + TOKEN_LIFETIME_FALLBACK
-            )
+            self._token_expiry = datetime.now(UTC) + TOKEN_LIFETIME_FALLBACK
         _LOGGER.debug(
             "Successful POST to %sauth, token valid until %s",
             BASE_URL,
@@ -282,10 +288,10 @@ class GlowApiClient:
         back to a full password authentication. Caller must hold the auth
         lock.
         """
-        if self._token is None or datetime.now(timezone.utc) >= self._token_expiry:
+        if self._token is None or datetime.now(UTC) >= self._token_expiry:
             return False
         try:
-            resp = await self._session.get(
+            async with self._session.get(
                 f"{BASE_URL}auth/newToken",
                 headers={
                     "Content-Type": "application/json",
@@ -293,29 +299,25 @@ class GlowApiClient:
                     "token": self._token,
                 },
                 timeout=REQUEST_TIMEOUT,
-            )
-            if resp.status != 200:
-                _LOGGER.debug("Token refresh returned status %s", resp.status)
-                return False
-            data = await resp.json()
+            ) as resp:
+                if resp.status != 200:
+                    _LOGGER.debug("Token refresh returned status %s", resp.status)
+                    return False
+                data = await resp.json(content_type=None)
         except (TimeoutError, aiohttp.ClientError, ValueError) as ex:
             _LOGGER.debug("Token refresh failed: %s", ex)
             return False
 
-        if not data.get("valid") or "token" not in data:
+        if not isinstance(data, dict) or not data.get("valid") or "token" not in data:
             return False
 
         self._token = data["token"]
         exp = data.get("exp")
         if exp:
-            self._token_expiry = datetime.fromtimestamp(exp, tz=timezone.utc)
+            self._token_expiry = datetime.fromtimestamp(exp, tz=UTC)
         else:
-            self._token_expiry = (
-                datetime.now(timezone.utc) + TOKEN_LIFETIME_FALLBACK
-            )
-        _LOGGER.debug(
-            "Refreshed the API token, now valid until %s", self._token_expiry
-        )
+            self._token_expiry = datetime.now(UTC) + TOKEN_LIFETIME_FALLBACK
+        _LOGGER.debug("Refreshed the API token, now valid until %s", self._token_expiry)
         return True
 
     async def _ensure_token(self) -> None:
@@ -327,17 +329,20 @@ class GlowApiClient:
         async with self._auth_lock:
             if (
                 self._token is None
-                or datetime.now(timezone.utc)
-                >= self._token_expiry - TOKEN_EXPIRY_MARGIN
-            ):
-                if not await self._refresh_token():
-                    await self._authenticate()
+                or datetime.now(UTC) >= self._token_expiry - TOKEN_EXPIRY_MARGIN
+            ) and not await self._refresh_token():
+                await self._authenticate()
 
     async def _send(
         self, method: str, path: str, params: dict | None = None
-    ) -> aiohttp.ClientResponse:
-        """Perform a request with the current auth headers."""
-        return await self._session.request(
+    ) -> tuple[int, Any]:
+        """Perform a request with the current auth headers.
+
+        Returns the status and, for a 200, the decoded body. The response is
+        always read inside the context manager so the connection goes back
+        to the pool even when the status is an error.
+        """
+        async with self._session.request(
             method,
             f"{BASE_URL}{path}",
             headers={
@@ -347,7 +352,17 @@ class GlowApiClient:
             },
             params=params,
             timeout=REQUEST_TIMEOUT,
-        )
+        ) as resp:
+            if resp.status != 200:
+                return resp.status, None
+            try:
+                # The platform does not always label JSON as such
+                return resp.status, await resp.json(content_type=None)
+            except ValueError as ex:
+                raise GlowApiError(
+                    f"{method} {path} returned a body that is not JSON",
+                    status=resp.status,
+                ) from ex
 
     async def _request(
         self, path: str, params: dict | None = None, method: str = "GET"
@@ -355,19 +370,19 @@ class GlowApiClient:
         """Perform an authenticated request, re-authenticating on a 401."""
         await self._ensure_token()
         try:
-            resp = await self._send(method, path, params)
-            if resp.status == 401:
+            status, payload = await self._send(method, path, params)
+            if status == 401:
                 # The token was revoked before its expiry time; retry once
                 _LOGGER.debug("Token rejected by the API, re-authenticating")
                 async with self._auth_lock:
                     await self._authenticate()
-                resp = await self._send(method, path, params)
-            if resp.status != 200:
+                status, payload = await self._send(method, path, params)
+            if status != 200:
                 raise GlowApiError(
-                    f"{method} {path} returned status {resp.status}",
-                    status=resp.status,
+                    f"{method} {path} returned status {status}",
+                    status=status,
                 )
-            return await resp.json()
+            return payload
         except TimeoutError as ex:
             raise GlowTimeoutError(f"Timeout during {method} {path}") from ex
         except aiohttp.ClientError as ex:
@@ -378,12 +393,15 @@ class GlowApiClient:
         payload = await self._request("virtualentity")
         return [
             VirtualEntity(id=elt["veId"], name=elt.get("name"))
-            for elt in payload
+            for elt in payload or []
+            if isinstance(elt, dict) and "veId" in elt
         ]
 
     async def get_resources(self, ve_id: str) -> list[Resource]:
         """Return the full resource definitions for a virtual entity."""
         payload = await self._request(f"virtualentity/{ve_id}/resources")
+        if not isinstance(payload, dict):
+            return []
         return [
             Resource(
                 id=elt["resourceId"],
@@ -393,7 +411,8 @@ class GlowApiClient:
                 description=elt.get("description"),
                 active=elt.get("active"),
             )
-            for elt in payload.get("resources", [])
+            for elt in payload.get("resources") or []
+            if isinstance(elt, dict) and "resourceId" in elt
         ]
 
     async def get_readings(
@@ -419,13 +438,16 @@ class GlowApiClient:
             "nulls": "1",
         }
         payload = await self._request(f"resource/{resource_id}/readings", params)
+        data = payload.get("data") if isinstance(payload, dict) else None
         return [
             (
-                datetime.fromtimestamp(entry[0], tz=timezone.utc).astimezone(),
+                datetime.fromtimestamp(entry[0], tz=UTC).astimezone(),
                 entry[1],
             )
-            for entry in payload.get("data", [])
-            if entry[1] is not None
+            for entry in data or []
+            if isinstance(entry, (list, tuple))
+            and len(entry) >= 2
+            and entry[1] is not None
         ]
 
     async def catchup(self, resource_id: str) -> Any:
@@ -435,8 +457,8 @@ class GlowApiClient:
     async def get_tariff(self, resource_id: str) -> TariffRates | None:
         """Return the current tariff rates, or None if the API has none."""
         payload = await self._request(f"resource/{resource_id}/tariff")
-        data = payload.get("data") or []
-        if not data:
+        data = (payload.get("data") if isinstance(payload, dict) else None) or []
+        if not data or not isinstance(data[-1], dict):
             return None
         # Use the last entry, which is the tariff currently in effect
         return _parse_tariff(data[-1])
@@ -450,7 +472,7 @@ class GlowApiClient:
         """
         payload = await self._request(f"resource/{resource_id}/tariff-list")
         entries = []
-        data = payload.get("data") or [] if isinstance(payload, dict) else []
+        data = (payload.get("data") if isinstance(payload, dict) else None) or []
         for entry in data:
             if not isinstance(entry, dict):
                 continue
@@ -461,9 +483,7 @@ class GlowApiClient:
                 try:
                     # Dates come back naive, e.g. "2018-12-12 00:00:00"; the
                     # platform stores everything in UTC
-                    when = datetime.fromisoformat(effective).replace(
-                        tzinfo=timezone.utc
-                    )
+                    when = datetime.fromisoformat(effective).replace(tzinfo=UTC)
                 except ValueError:
                     _LOGGER.debug("Could not parse tariff date %s", effective)
             entries.append(
@@ -474,10 +494,7 @@ class GlowApiClient:
                     standing_charge=rates.standing_charge if rates else None,
                 )
             )
-        entries.sort(
-            key=lambda e: e.effective_from
-            or datetime.min.replace(tzinfo=timezone.utc)
-        )
+        entries.sort(key=lambda e: e.effective_from or datetime.min.replace(tzinfo=UTC))
         return entries
 
     async def get_current(self, resource_id: str) -> CurrentReading | None:
@@ -507,13 +524,11 @@ class GlowApiClient:
         ts = data.get(key) if isinstance(data, dict) else None
         if ts is None:
             return None
-        return datetime.fromtimestamp(ts, tz=timezone.utc).astimezone()
+        return datetime.fromtimestamp(ts, tz=UTC).astimezone()
 
     async def get_last_time(self, resource_id: str) -> datetime | None:
         """Return the local time of the most recent available reading."""
-        return await self._get_timestamp(
-            f"resource/{resource_id}/last-time", "lastTs"
-        )
+        return await self._get_timestamp(f"resource/{resource_id}/last-time", "lastTs")
 
     async def get_first_time(self, resource_id: str) -> datetime | None:
         """Return the local time of the oldest available reading.
@@ -530,9 +545,7 @@ class GlowApiClient:
         Useful when the platform is serving stale readings; the next request
         is then answered from the underlying data.
         """
-        return await self._request(
-            f"resource/{resource_id}/cache", method="DELETE"
-        )
+        return await self._request(f"resource/{resource_id}/cache", method="DELETE")
 
     async def get_devices(self) -> list[GlowDevice]:
         """Return the physical devices registered to the account."""
@@ -555,7 +568,9 @@ class GlowApiClient:
     async def get_meter_points(self) -> list[MeterPoint]:
         """Return the account's meter points (MPAN/MPRN) with their status."""
         payload = await self._request("user/verification/status")
-        points = payload.get("meterPointVerification") if isinstance(payload, dict) else None
+        points = (
+            payload.get("meterPointVerification") if isinstance(payload, dict) else None
+        )
         result = []
         for elt in points or []:
             if not isinstance(elt, dict) or elt.get("mpxn") is None:
@@ -563,7 +578,7 @@ class GlowApiClient:
             result.append(
                 MeterPoint(
                     mpxn=str(elt["mpxn"]),
-                    kind=elt.get("mpxnKey", "mpxn"),
+                    kind=str(elt.get("mpxnKey") or "mpxn").lower(),
                     is_verified=elt.get("isVerified"),
                     valid_until=_parse_iso_datetime(elt.get("isValidUntil")),
                 )
@@ -605,4 +620,4 @@ class GlowApiClient:
         ts = payload.get("value")
         if not ts:
             return None
-        return datetime.fromtimestamp(ts, tz=timezone.utc).astimezone()
+        return datetime.fromtimestamp(ts, tz=UTC).astimezone()

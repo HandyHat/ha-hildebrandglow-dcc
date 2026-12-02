@@ -1,102 +1,188 @@
-"""Services for the Hildebrand Glow (DCC) integration.
+"""Actions for the Hildebrand Glow (DCC) integration.
 
-Both services address the same problem: the platform is serving readings
+Both actions address the same problem: the platform is serving readings
 that look stale or wrong. Catchup asks it to pull fresh data from the DCC,
 while clearing the cache makes it answer the next request from the
-underlying data rather than what it cached earlier.
+underlying data rather than what it cached earlier. Either way the meter's
+data is then fetched again straight away.
 """
+
 from __future__ import annotations
 
 import logging
 
-from homeassistant.core import HomeAssistant, ServiceCall
-from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import device_registry as dr
-
-from .const import (
-    DATA_CLIENT,
-    DATA_RESOURCES,
-    DOMAIN,
-    SERVICE_CATCHUP,
-    SERVICE_CLEAR_CACHE,
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.const import (
+    ATTR_AREA_ID,
+    ATTR_DEVICE_ID,
+    ATTR_ENTITY_ID,
+    ATTR_FLOOR_ID,
+    ATTR_LABEL_ID,
 )
-from .glow_api import GlowApiClient, GlowError
+from homeassistant.core import HomeAssistant, ServiceCall, callback
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import device_registry as dr, entity_registry as er
+from homeassistant.helpers.service import async_extract_referenced_entity_ids
+
+from .const import DOMAIN, SERVICE_CATCHUP, SERVICE_CLEAR_CACHE
+from .glow_api import GlowAuthError, GlowError
+from .models import GlowConfigEntry, GlowMeter
 
 _LOGGER = logging.getLogger(__name__)
 
+TARGET_KEYS = (
+    ATTR_AREA_ID,
+    ATTR_DEVICE_ID,
+    ATTR_ENTITY_ID,
+    ATTR_FLOOR_ID,
+    ATTR_LABEL_ID,
+)
 
-def _targets(hass: HomeAssistant, call: ServiceCall) -> list[tuple[GlowApiClient, str]]:
-    """Resolve a service call to the (client, resource id) pairs to act on.
+
+def _loaded_entries(hass: HomeAssistant) -> list[GlowConfigEntry]:
+    """Return the config entries that are set up."""
+    return [
+        entry
+        for entry in hass.config_entries.async_entries(DOMAIN)
+        if entry.state is ConfigEntryState.LOADED
+    ]
+
+
+def _targets(
+    hass: HomeAssistant, call: ServiceCall
+) -> list[tuple[GlowConfigEntry, GlowMeter]]:
+    """Resolve an action call to the meters it acts on.
 
     With no target the call covers every meter the integration knows about;
-    otherwise the targeted devices are mapped back to their resources.
+    otherwise the targeted devices are mapped back to their meters.
     """
-    entries: dict = hass.data.get(DOMAIN, {})
-    device_ids = call.data.get("device_id") or []
-    if isinstance(device_ids, str):
-        device_ids = [device_ids]
+    entries = _loaded_entries(hass)
+    if not entries:
+        raise ServiceValidationError(
+            translation_domain=DOMAIN, translation_key="not_loaded"
+        )
 
-    if not device_ids:
+    if not any(call.data.get(key) for key in TARGET_KEYS):
         return [
-            (data[DATA_CLIENT], resource_id)
-            for data in entries.values()
-            for resource_id in sorted(data[DATA_RESOURCES])
+            (entry, meter) for entry in entries for meter in entry.runtime_data.meters
         ]
 
+    # Any kind of target (device, entity, area, floor or label) is resolved
+    # to the devices behind it; a meter is acted on through its device
+    selected = async_extract_referenced_entity_ids(hass, call)
+    for device_id in selected.missing_devices:
+        raise ServiceValidationError(
+            translation_domain=DOMAIN,
+            translation_key="unknown_device",
+            translation_placeholders={"device_id": device_id},
+        )
+    device_ids = set(selected.referenced_devices)
+    entities = er.async_get(hass)
+    for entity_id in selected.referenced | selected.indirectly_referenced:
+        if (entity := entities.async_get(entity_id)) and entity.device_id:
+            device_ids.add(entity.device_id)
+
     registry = dr.async_get(hass)
-    targets = []
+    by_id = {entry.entry_id: entry for entry in entries}
+    targets: list[tuple[GlowConfigEntry, GlowMeter]] = []
     for device_id in device_ids:
         device = registry.async_get(device_id)
         if device is None:
-            raise HomeAssistantError(f"Unknown device {device_id}")
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="unknown_device",
+                translation_placeholders={"device_id": device_id},
+            )
+        identifiers = {
+            identifier for domain, identifier in device.identifiers if domain == DOMAIN
+        }
         for entry_id in device.config_entries:
-            data = entries.get(entry_id)
-            if data is None:
+            entry = by_id.get(entry_id)
+            if entry is None:
                 continue
             # Meter devices are identified by their resource ID; other
-            # devices, such as gateways, have no resource to act on
-            for domain, identifier in device.identifiers:
-                if domain == DOMAIN and identifier in data[DATA_RESOURCES]:
-                    targets.append((data[DATA_CLIENT], identifier))
+            # devices, such as gateways, have no meter to act on
+            targets.extend(
+                (entry, meter)
+                for meter in entry.runtime_data.meters
+                if meter.resource.id in identifiers
+            )
 
     if not targets:
-        raise HomeAssistantError(
-            "No Hildebrand Glow meters found for the selected devices"
+        raise ServiceValidationError(
+            translation_domain=DOMAIN, translation_key="no_meters"
         )
     return targets
 
 
-async def _async_run(
-    hass: HomeAssistant, call: ServiceCall, action: str, description: str
-) -> None:
-    """Call a client method for every resource the service targets."""
-    failures = []
-    for client, resource_id in _targets(hass, call):
-        try:
-            await getattr(client, action)(resource_id)
-            _LOGGER.debug("%s succeeded for resource %s", description, resource_id)
-        except GlowError as ex:
-            _LOGGER.error("%s failed for resource %s: %s", description, resource_id, ex)
-            failures.append(resource_id)
+# Readable names for the error message
+ACTION_NAMES = {"catchup": "Catch up", "clear_cache": "Clear cache"}
+
+
+def _resources(meter: GlowMeter, action: str) -> list[str]:
+    """Return the resources an action applies to for one meter.
+
+    The DCC catchup covers the whole meter, but each resource has a cache of
+    its own, so clearing it covers the cost and export resources too.
+    """
+    if action != "clear_cache":
+        return [meter.resource.id]
+    return [
+        resource.id
+        for resource in (meter.resource, meter.cost_resource, meter.export_resource)
+        if resource is not None
+    ]
+
+
+async def _async_run(hass: HomeAssistant, call: ServiceCall, action: str) -> None:
+    """Call a client method for every meter the action targets."""
+    failures: list[str] = []
+    for entry, meter in _targets(hass, call):
+        client = entry.runtime_data.client
+        meter_ok = True
+        for resource_id in _resources(meter, action):
+            try:
+                await getattr(client, action)(resource_id)
+            except GlowAuthError as ex:
+                _LOGGER.error("%s failed for resource %s: %s", action, resource_id, ex)
+                entry.async_start_reauth(hass)
+                failures.append(resource_id)
+                meter_ok = False
+            except GlowError as ex:
+                _LOGGER.error("%s failed for resource %s: %s", action, resource_id, ex)
+                failures.append(resource_id)
+                meter_ok = False
+            else:
+                _LOGGER.debug("%s succeeded for resource %s", action, resource_id)
+        if meter_ok:
+            # Pick up whatever the platform now has, rather than waiting
+            # for the next half-hourly window
+            meter.coordinator.request_daily_refresh()
+            await meter.coordinator.async_request_refresh()
 
     if failures:
         raise HomeAssistantError(
-            f"{description} failed for {len(failures)} meter(s): {', '.join(failures)}"
+            translation_domain=DOMAIN,
+            translation_key="action_failed",
+            translation_placeholders={
+                "action": ACTION_NAMES[action],
+                "count": str(len(failures)),
+                "resources": ", ".join(failures),
+            },
         )
 
 
-async def async_register_services(hass: HomeAssistant) -> None:
-    """Register the integration's services, once per Home Assistant run."""
-    if hass.services.has_service(DOMAIN, SERVICE_CATCHUP):
-        return
+@callback
+def async_setup_services(hass: HomeAssistant) -> None:
+    """Register the integration's actions."""
 
     async def handle_catchup(call: ServiceCall) -> None:
         """Ask the platform to pull the latest readings from the DCC."""
-        await _async_run(hass, call, "catchup", "Catchup")
+        await _async_run(hass, call, "catchup")
 
     async def handle_clear_cache(call: ServiceCall) -> None:
         """Drop the platform's cached data for the targeted meters."""
-        await _async_run(hass, call, "clear_cache", "Cache clear")
+        await _async_run(hass, call, "clear_cache")
 
     hass.services.async_register(DOMAIN, SERVICE_CATCHUP, handle_catchup)
     hass.services.async_register(DOMAIN, SERVICE_CLEAR_CACHE, handle_clear_cache)

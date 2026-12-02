@@ -1,0 +1,41 @@
+{
+  "entity": {
+    "sensor": {
+      "gas_usage": {
+        "default": "mdi:fire"
+      },
+      "rate": {
+        "default": "mdi:cash-multiple"
+      },
+      "meter_reading": {
+        "default": "mdi:counter"
+      },
+      "export_meter_reading": {
+        "default": "mdi:transmission-tower-export"
+      },
+      "export": {
+        "default": "mdi:transmission-tower-export"
+      },
+      "tariff": {
+        "default": "mdi:script-text-outline"
+      },
+      "mpan": {
+        "default": "mdi:meter-electric-outline"
+      },
+      "mprn": {
+        "default": "mdi:meter-gas-outline"
+      },
+      "meter_point": {
+        "default": "mdi:meter-electric-outline"
+      }
+    }
+  },
+  "services": {
+    "catchup": {
+      "service": "mdi:cloud-download-outline"
+    },
+    "clear_cache": {
+      "service": "mdi:cached"
+    }
+  }
+}

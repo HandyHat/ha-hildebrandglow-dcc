@@ -1,99 +1,93 @@
-"""Platform for binary sensor integration.
+"""Binary sensor platform for the Hildebrand Glow (DCC) integration.
 
 Provides a connectivity sensor for Glow gateway hardware (IHD/CAD). Devices
-that never report packet timestamps — such as the meters themselves on
-DCC-only accounts — are skipped, so accounts without hardware simply get no
+that never report packet timestamps, such as the meters themselves on
+DCC-only accounts, are skipped, so accounts without hardware simply get no
 binary sensors.
 """
+
 from __future__ import annotations
 
-from collections.abc import Callable
-from datetime import datetime, timedelta
-import logging
+from datetime import datetime
+from typing import Any
 
 from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
     BinarySensorEntity,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
-from .const import DATA_CLIENT, DOMAIN
-from .glow_api import GlowApiClient, GlowDevice
-from .helpers import api_call, probe_call
+from .const import DOMAIN, GATEWAY_OFFLINE_AFTER, MANUFACTURER
+from .coordinator import GlowAccountCoordinator
+from .models import GlowConfigEntry, GlowGateway
 
-_LOGGER = logging.getLogger(__name__)
-
-SCAN_INTERVAL = timedelta(minutes=1)
-# The CAD normally reports every few seconds; treat a long silence as offline
-OFFLINE_AFTER = timedelta(minutes=10)
+# Every entity is driven by a coordinator
+PARALLEL_UPDATES = 0
 
 
 async def async_setup_entry(
-    hass: HomeAssistant, entry: ConfigEntry, async_add_entities: Callable
-) -> bool:
-    """Set up the binary sensor platform."""
-    client: GlowApiClient = hass.data[DOMAIN][entry.entry_id][DATA_CLIENT]
-
-    devices = await probe_call(client.get_devices(), "GET to device") or []
-
-    entities = []
-    for device in devices:
-        last_seen = await probe_call(
-            client.get_device_last_seen(device.id),
-            f"status probe for device {device.id}",
-        )
-        if last_seen is None:
-            _LOGGER.debug(
-                "Device %s (%s) reports no packet timestamps; "
-                "skipping the connectivity sensor",
-                device.id,
-                device.description,
-            )
-            continue
-        entities.append(GatewayConnectivity(client, device, last_seen))
-
-    async_add_entities(entities)
-
-    return True
+    hass: HomeAssistant,
+    entry: GlowConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+) -> None:
+    """Set up a connectivity sensor for each gateway."""
+    runtime = entry.runtime_data
+    if runtime.account_coordinator is None:
+        return
+    async_add_entities(
+        GatewayConnectivity(runtime.account_coordinator, gateway)
+        for gateway in runtime.gateways
+    )
 
 
-class GatewayConnectivity(BinarySensorEntity):
+class GatewayConnectivity(
+    CoordinatorEntity[GlowAccountCoordinator], BinarySensorEntity
+):
     """Whether a Glow gateway (IHD/CAD) is sending data to the platform."""
 
     _attr_device_class = BinarySensorDeviceClass.CONNECTIVITY
     _attr_entity_category = EntityCategory.DIAGNOSTIC
+    # No name or translation key: the entity takes its device class's name,
+    # "Connectivity"
     _attr_has_entity_name = True
-    _attr_name = "Connectivity"
 
     def __init__(
-        self, client: GlowApiClient, device: GlowDevice, last_seen: datetime
+        self, coordinator: GlowAccountCoordinator, gateway: GlowGateway
     ) -> None:
-        """Initialize the sensor with the timestamp probed during setup."""
-        self._attr_unique_id = device.id + "-connectivity"
-
-        self.client = client
+        """Initialize the sensor for one gateway."""
+        super().__init__(coordinator)
+        device = gateway.device
         self.device = device
-        self._last_seen = last_seen
-        self._update_state()
-
-    @property
-    def device_info(self) -> DeviceInfo:
-        """Return device information."""
-        return DeviceInfo(
-            identifiers={(DOMAIN, self.device.id)},
-            manufacturer="Hildebrand",
-            model=self.device.description or "Glow gateway",
-            name=self.device.description or "Glow gateway",
+        self._attr_unique_id = f"{device.id}-connectivity"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, device.id)},
+            manufacturer=MANUFACTURER,
+            model=device.description or "Glow gateway",
+            name=device.description or "Glow gateway",
         )
 
     @property
-    def extra_state_attributes(self) -> dict:
+    def _last_seen(self) -> datetime | None:
+        """Return when the gateway last reported."""
+        return self.coordinator.data.last_seen.get(self.device.id)
+
+    @property
+    def is_on(self) -> bool | None:
+        """Derive connectivity from the age of the last reported packet."""
+        last_seen = self._last_seen
+        if last_seen is None:
+            return None
+        return dt_util.utcnow() - last_seen < GATEWAY_OFFLINE_AFTER
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
         """Expose when the gateway last reported and its hardware IDs."""
-        attrs = {"last_seen": self._last_seen}
+        attrs: dict[str, Any] = {"last_seen": self._last_seen}
         if self.device.hardware_id:
             attrs["hardware_id"] = self.device.hardware_id
         if self.device.hardware_ids:
@@ -104,21 +98,3 @@ class GatewayConnectivity(BinarySensorEntity):
                 }
             )
         return attrs
-
-    def _update_state(self) -> None:
-        """Derive connectivity from the age of the last reported packet."""
-        self._attr_is_on = (
-            dt_util.utcnow() - self._last_seen < OFFLINE_AFTER
-        )
-
-    async def async_update(self) -> None:
-        """Fetch the latest packet timestamp for the gateway."""
-        last_seen = await api_call(
-            self.client.get_device_last_seen(self.device.id),
-            f"status for device {self.device.id}",
-        )
-        if last_seen is not None:
-            self._last_seen = last_seen
-        # A transient API failure keeps the previous timestamp, so the
-        # sensor naturally flips to disconnected once it goes stale
-        self._update_state()
