@@ -16,5 +16,5 @@
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/raymondjstone/ha-hildebrandglow-dcc/issues",
   "requirements": [],
-  "version": "1.4.0"
+  "version": "1.4.1"
 }
