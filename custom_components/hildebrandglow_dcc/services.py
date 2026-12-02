@@ -22,7 +22,12 @@ from homeassistant.const import (
 from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
-from homeassistant.helpers.service import async_extract_referenced_entity_ids
+from homeassistant.helpers.target import async_extract_referenced_entity_ids
+
+try:
+    from homeassistant.helpers.target import TargetSelection
+except ImportError:  # older Home Assistant, such as 2025.8
+    from homeassistant.helpers.target import TargetSelectorData as TargetSelection
 
 from .const import DOMAIN, SERVICE_CATCHUP, SERVICE_CLEAR_CACHE
 from .glow_api import GlowAuthError, GlowError
@@ -69,7 +74,7 @@ def _targets(
 
     # Any kind of target (device, entity, area, floor or label) is resolved
     # to the devices behind it; a meter is acted on through its device
-    selected = async_extract_referenced_entity_ids(hass, call)
+    selected = async_extract_referenced_entity_ids(hass, TargetSelection(call.data))
     for device_id in selected.missing_devices:
         raise ServiceValidationError(
             translation_domain=DOMAIN,

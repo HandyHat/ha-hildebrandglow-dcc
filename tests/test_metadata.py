@@ -68,9 +68,15 @@ def test_services_yaml() -> None:
 
 
 def test_translations() -> None:
-    """The English translation matches strings.json, which holds no HTML."""
-    strings = _json(COMPONENT / "strings.json")
-    assert _json(COMPONENT / "translations" / "en.json") == strings
-    for path, value in _strings(strings):
+    """The English translation matches strings.json, and neither holds HTML."""
+    strings = dict(_strings(_json(COMPONENT / "strings.json")))
+    english = dict(_strings(_json(COMPONENT / "translations" / "en.json")))
+    assert english.keys() == strings.keys()
+    for path, value in strings.items():
+        # [%key:...] references are resolved into the English translation
+        if not value.startswith("[%key:"):
+            assert english[path] == value, path
+    for path, value in (strings | english).items():
         assert not re.search(r"<[^>]+>", value), path
-    assert set(strings["services"]) == {SERVICE_CATCHUP, SERVICE_CLEAR_CACHE}
+    services = {path.split(".")[1] for path in strings if path.startswith("services.")}
+    assert services == {SERVICE_CATCHUP, SERVICE_CLEAR_CACHE}

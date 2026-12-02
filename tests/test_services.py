@@ -28,8 +28,10 @@ async def loaded(hass: HomeAssistant, mock_client, config_entry):
     return config_entry
 
 
-def _called(mock) -> list[str]:
-    return sorted(call.args[0] for call in mock.call_args_list)
+def _called(mock) -> set[str]:
+    # A set, since the daily refresh that follows an action makes a catchup
+    # call of its own for the same meter
+    return {call.args[0] for call in mock.call_args_list}
 
 
 def _device_id(hass: HomeAssistant, identifier: str) -> str:
@@ -44,7 +46,7 @@ async def test_entity_target(hass: HomeAssistant, mock_client, loaded) -> None:
     await hass.services.async_call(
         DOMAIN, "catchup", {"entity_id": entity_id}, blocking=True
     )
-    assert _called(mock_client.catchup) == [ELEC]
+    assert _called(mock_client.catchup) == {ELEC}
 
 
 async def test_device_target(hass: HomeAssistant, mock_client, loaded) -> None:
@@ -52,7 +54,7 @@ async def test_device_target(hass: HomeAssistant, mock_client, loaded) -> None:
     await hass.services.async_call(
         DOMAIN, "catchup", {"device_id": _device_id(hass, GAS)}, blocking=True
     )
-    assert _called(mock_client.catchup) == [GAS]
+    assert _called(mock_client.catchup) == {GAS}
 
 
 async def test_clear_cache_covers_cost_and_export(
@@ -62,7 +64,7 @@ async def test_clear_cache_covers_cost_and_export(
     await hass.services.async_call(
         DOMAIN, "clear_cache", {"device_id": _device_id(hass, ELEC)}, blocking=True
     )
-    assert _called(mock_client.clear_cache) == sorted([ELEC, ELEC_COST, ELEC_EXPORT])
+    assert _called(mock_client.clear_cache) == {ELEC, ELEC_COST, ELEC_EXPORT}
 
 
 async def test_device_without_meter(hass: HomeAssistant, mock_client, loaded) -> None:
@@ -87,6 +89,7 @@ async def test_unknown_device(hass: HomeAssistant, mock_client, loaded) -> None:
 
 async def test_api_failure_reported(hass: HomeAssistant, mock_client, loaded) -> None:
     """A failing call is reported after every other meter has been tried."""
+
     async def catchup(resource_id):
         if resource_id == GAS:
             raise GlowConnectionError("down")
