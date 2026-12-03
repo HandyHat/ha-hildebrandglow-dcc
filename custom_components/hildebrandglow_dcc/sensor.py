@@ -1,464 +1,495 @@
-"""Platform for sensor integration."""
+"""Sensor platform for the Hildebrand Glow (DCC) integration.
+
+Unique IDs are unchanged from the versions before the switch to
+coordinators, so existing entities and their history carry over. With the
+MQTT feed switched on, the usage, tariff, power and meter register sensors
+keep their unique IDs and take their values from the feed instead.
+"""
+
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime, time, timedelta
+from dataclasses import dataclass
+from datetime import datetime
 import logging
-
-import requests
+from typing import Any
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
+    SensorEntityDescription,
     SensorStateClass,
 )
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import UnitOfEnergy
+from homeassistant.const import EntityCategory, UnitOfEnergy, UnitOfPower
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.entity import DeviceInfo
-from homeassistant.helpers.update_coordinator import (
-    CoordinatorEntity,
-    DataUpdateCoordinator,
-)
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.typing import StateType
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN
+from .const import DOMAIN, LIVE_STALE_AFTER, MANUFACTURER, MODEL
+from .coordinator import (
+    GlowAccountCoordinator,
+    GlowMeterCoordinator,
+    GlowPowerCoordinator,
+    MeterData,
+)
+from .entity import GlowMeterEntity
+from .glow_api import TariffHistoryEntry
+from .helpers import POWER_UNITS, normalise_unit, reading_unit
+from .models import GlowConfigEntry, GlowMeter, GlowMeterPoint
 
 _LOGGER = logging.getLogger(__name__)
-SCAN_INTERVAL = timedelta(minutes=5)
+
+# Every entity is driven by a coordinator
+PARALLEL_UPDATES = 0
+
+CURRENCY = "GBP"
+
+
+def _scaled(value: float | None, divisor: float, digits: int) -> float | None:
+    """Return a value from the API scaled and rounded, or None."""
+    if value is None:
+        return None
+    try:
+        return round(float(value) / divisor, digits)
+    except (TypeError, ValueError):
+        return None
+
+
+@dataclass(frozen=True, kw_only=True)
+class GlowMeterSensorDescription(SensorEntityDescription):
+    """Describes a sensor fed by a meter's polling coordinator."""
+
+    value_fn: Callable[[MeterData], StateType]
+    unique_id_fn: Callable[[GlowMeter], str]
+
+
+USAGE = GlowMeterSensorDescription(
+    key="usage",
+    translation_key="usage",
+    device_class=SensorDeviceClass.ENERGY,
+    native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+    state_class=SensorStateClass.TOTAL_INCREASING,
+    value_fn=lambda data: _scaled(data.usage, 1, 2),
+    unique_id_fn=lambda meter: meter.resource.id,
+)
+# The cost resets to zero each day. The monetary device class only permits
+# the total state class, so last_reset is published alongside it
+COST = GlowMeterSensorDescription(
+    key="cost",
+    translation_key="cost",
+    device_class=SensorDeviceClass.MONETARY,
+    native_unit_of_measurement=CURRENCY,
+    state_class=SensorStateClass.TOTAL,
+    value_fn=lambda data: _scaled(data.cost, 100, 2),
+    unique_id_fn=lambda meter: meter.cost_resource.id,
+)
+EXPORT = GlowMeterSensorDescription(
+    key="export",
+    translation_key="export",
+    device_class=SensorDeviceClass.ENERGY,
+    native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+    state_class=SensorStateClass.TOTAL_INCREASING,
+    value_fn=lambda data: _scaled(data.export, 1, 2),
+    unique_id_fn=lambda meter: meter.export_resource.id,
+)
+STANDING = GlowMeterSensorDescription(
+    key="standing_charge",
+    translation_key="standing_charge",
+    device_class=SensorDeviceClass.MONETARY,
+    native_unit_of_measurement=CURRENCY,
+    suggested_display_precision=4,
+    value_fn=lambda data: _scaled(
+        data.rates.standing_charge if data.rates else None, 100, 4
+    ),
+    unique_id_fn=lambda meter: f"{meter.resource.id}-tariff",
+)
+# There is no device class for a price per unit of energy
+RATE = GlowMeterSensorDescription(
+    key="rate",
+    translation_key="rate",
+    native_unit_of_measurement=f"{CURRENCY}/{UnitOfEnergy.KILO_WATT_HOUR}",
+    suggested_display_precision=4,
+    value_fn=lambda data: _scaled(data.rates.rate if data.rates else None, 100, 4),
+    unique_id_fn=lambda meter: f"{meter.resource.id}-rate",
+)
 
 
 async def async_setup_entry(
-    hass: HomeAssistant, entry: ConfigEntry, async_add_entities: Callable
-) -> bool:
-    """Set up the sensor platform."""
-    entities: list = []
-    meters: dict = {}
+    hass: HomeAssistant,
+    entry: GlowConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+) -> None:
+    """Set up the sensors for every meter on the account."""
+    runtime = entry.runtime_data
+    entities: list[SensorEntity] = []
 
-    # Get API object from the config flow
-    glowmarkt = hass.data[DOMAIN][entry.entry_id]
+    for meter in runtime.meters:
+        coordinator = meter.coordinator
+        mqtt = meter.mqtt_coordinator
 
-    # Gather all virtual entities on the account
-    virtual_entities: dict = {}
-    try:
-        virtual_entities = await hass.async_add_executor_job(
-            glowmarkt.get_virtual_entities
-        )
-        _LOGGER.debug("Successful GET to %svirtualentity", glowmarkt.url)
-    except requests.Timeout as ex:
-        _LOGGER.error("Timeout: %s", ex)
-    except requests.exceptions.ConnectionError as ex:
-        _LOGGER.error("Cannot connect: %s", ex)
-    # Can't use the RuntimeError exception from the library as it's not a subclass of Exception
-    except Exception as ex:  # pylint: disable=broad-except
-        if "Request failed" in str(ex):
-            _LOGGER.error(
-                "Non-200 Status Code. The Glow API may be experiencing issues"
-            )
+        if mqtt is None:
+            _remove_mqtt_only_entities(hass, meter)
+            entities.append(GlowMeterSensor(coordinator, meter, USAGE))
+            entities.append(GlowMeterSensor(coordinator, meter, STANDING))
+            entities.append(GlowMeterSensor(coordinator, meter, RATE))
+            if meter.power_coordinator is not None:
+                entities.append(GlowApiPowerSensor(meter.power_coordinator, meter))
+            if meter.meter_read is not None:
+                entities.append(GlowApiMeterReadingSensor(coordinator, meter))
         else:
-            _LOGGER.exception("Unexpected exception: %s. Please open an issue", ex)
+            # pylint: disable-next=import-outside-toplevel
+            from .mqtt_sensor import mqtt_sensors
 
-    for virtual_entity in virtual_entities:
-        # Gather all resources for each virtual entity
-        resources: dict = {}
-        try:
-            resources = await hass.async_add_executor_job(virtual_entity.get_resources)
+            entities.extend(mqtt_sensors(mqtt, meter, _is_energy_register(hass, meter)))
+
+        if meter.cost_resource is not None:
+            entities.append(GlowCostSensor(coordinator, meter, COST))
+            entities.append(GlowTariffSensor(coordinator, meter))
+        if meter.export_resource is not None:
+            entities.append(GlowMeterSensor(coordinator, meter, EXPORT))
+        entities.append(GlowLastReadingSensor(coordinator, meter))
+
+    if runtime.account_coordinator is not None:
+        entities.extend(
+            GlowMeterPointSensor(runtime.account_coordinator, meter_point)
+            for meter_point in runtime.meter_points
+        )
+
+    async_add_entities(entities)
+
+
+def _remove_mqtt_only_entities(hass: HomeAssistant, meter: GlowMeter) -> None:
+    """Remove the entities only the MQTT feed provides, once it is off.
+
+    Otherwise they would sit unavailable for good. The entities the API
+    mode also has keep their registry entries, for when it reports them.
+    """
+    registry = er.async_get(hass)
+    if entity_id := registry.async_get_entity_id(
+        "sensor", DOMAIN, f"{meter.resource.id}-export-meterread"
+    ):
+        registry.async_remove(entity_id)
+
+
+def _is_energy_register(hass: HomeAssistant, meter: GlowMeter) -> bool:
+    """Return whether the meter's reading entity already exists in energy units."""
+    registry = er.async_get(hass)
+    entity_id = registry.async_get_entity_id(
+        "sensor", DOMAIN, f"{meter.resource.id}-meterread"
+    )
+    entry = registry.async_get(entity_id) if entity_id else None
+    return entry is not None and entry.original_device_class == SensorDeviceClass.ENERGY
+
+
+class GlowMeterSensor(GlowMeterEntity[GlowMeterCoordinator], SensorEntity):
+    """A sensor whose value comes straight from the meter's coordinator."""
+
+    entity_description: GlowMeterSensorDescription
+
+    def __init__(
+        self,
+        coordinator: GlowMeterCoordinator,
+        meter: GlowMeter,
+        description: GlowMeterSensorDescription,
+    ) -> None:
+        """Initialize the sensor from its description."""
+        super().__init__(coordinator, meter, description.unique_id_fn(meter))
+        self.entity_description = description
+        if description.key == "usage" and meter.is_gas:
+            # Same name, but with a gas icon in place of the energy one
+            self._attr_translation_key = "gas_usage"
+
+    @property
+    def native_value(self) -> StateType:
+        """Return the latest value."""
+        return self.entity_description.value_fn(self.coordinator.data)
+
+
+class GlowCostSensor(GlowMeterSensor):
+    """Today's cost, which resets each day."""
+
+    @property
+    def last_reset(self) -> datetime | None:
+        """Return the start of the day the cost covers."""
+        return self.coordinator.data.cost_day_start
+
+
+class GlowApiPowerSensor(GlowMeterEntity[GlowPowerCoordinator], SensorEntity):
+    """The live power draw, polled from Glow hardware (CAD) via the API."""
+
+    _attr_device_class = SensorDeviceClass.POWER
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    # Hardware reporting in kW would otherwise be shown a thousand times low
+    _attr_suggested_unit_of_measurement = UnitOfPower.WATT
+    _attr_translation_key = "power"
+
+    def __init__(self, coordinator: GlowPowerCoordinator, meter: GlowMeter) -> None:
+        """Initialize the sensor with the unit reported at setup."""
+        super().__init__(coordinator, meter, f"{meter.resource.id}-power")
+        reported = normalise_unit(meter.current.units if meter.current else None)
+        self._attr_native_unit_of_measurement = POWER_UNITS.get(
+            reported, UnitOfPower.WATT
+        )
+
+    @property
+    def available(self) -> bool:
+        """Consider the sensor unavailable once the reading goes stale."""
+        reading = self.coordinator.data
+        return (
+            super().available
+            and reading is not None
+            and dt_util.utcnow() - reading.timestamp < LIVE_STALE_AFTER
+        )
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Expose the unit the API reported, which it sometimes omits."""
+        reading = self.coordinator.data
+        return {"reported_unit": reading.units if reading is not None else None}
+
+    @property
+    def native_value(self) -> float | None:
+        """Return the latest power reading, in the unit registered at setup."""
+        reading = self.coordinator.data
+        if reading is None:
+            return None
+        reported = normalise_unit(reading.units)
+        if (
+            reported in POWER_UNITS
+            and POWER_UNITS[reported] != self._attr_native_unit_of_measurement
+        ):
+            # Only a unit that is recognised and different is a reason to
+            # withhold the value; an unreported unit is not
             _LOGGER.debug(
-                "Successful GET to %svirtualentity/%s/resources",
-                glowmarkt.url,
-                virtual_entity.id,
+                "Ignoring a power reading for resource %s reported in %s, expected %s",
+                self.meter.resource.id,
+                reading.units,
+                self._attr_native_unit_of_measurement,
             )
-        except requests.Timeout as ex:
-            _LOGGER.error("Timeout: %s", ex)
-        except requests.exceptions.ConnectionError as ex:
-            _LOGGER.error("Cannot connect: %s", ex)
-        # Can't use the RuntimeError exception from the library as it's not a subclass of Exception
-        except Exception as ex:  # pylint: disable=broad-except
-            if "Request failed" in str(ex):
-                _LOGGER.error(
-                    "Non-200 Status Code. The Glow API may be experiencing issues"
+            return None
+        return reading.value
+
+
+class GlowApiMeterReadingSensor(GlowMeterEntity[GlowMeterCoordinator], SensorEntity):
+    """The cumulative register reading of the meter itself.
+
+    On a dual-rate meter, such as Economy 7, the API reports the combined
+    total of the day and night registers, so the value will not match
+    either of the figures the meter displays individually.
+    """
+
+    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+    _attr_suggested_display_precision = 3
+    _attr_translation_key = "meter_reading"
+
+    def __init__(self, coordinator: GlowMeterCoordinator, meter: GlowMeter) -> None:
+        """Initialize the sensor from the reading probed during setup."""
+        super().__init__(coordinator, meter, f"{meter.resource.id}-meterread")
+        initial = meter.meter_read
+        # Kept so that a later change of unit can be detected rather than
+        # silently rescaling the register by a factor of a thousand
+        self._units = initial.units
+        self._warned_units: str | None = None
+
+        device_class, unit = reading_unit(initial.units)
+        if device_class is None:
+            # The API does not always report a unit on this endpoint. Fall
+            # back to the one from the resource definition rather than
+            # dropping the sensor, which is the worse failure
+            device_class, unit = reading_unit(meter.resource.base_unit)
+            _LOGGER.warning(
+                "The Glow API reported the meter register for the %s meter "
+                "(id: %s) with an unrecognised unit (%r), so the unit from "
+                "the resource definition (%r) is being used instead. If the "
+                "reading looks wrong by a factor of a thousand, please open "
+                "an issue quoting both units",
+                meter.supply,
+                meter.resource.id,
+                initial.units,
+                meter.resource.base_unit,
+            )
+        self._attr_device_class = device_class
+        self._attr_native_unit_of_measurement = unit
+        if device_class == SensorDeviceClass.ENERGY:
+            # Registers are reported in Wh by some meters and kWh by others,
+            # so display them consistently whichever way they arrive
+            self._attr_suggested_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
+        self._attr_native_value = initial.value
+        self._attr_extra_state_attributes = {
+            "reported_unit": initial.units,
+            "resource_base_unit": meter.resource.base_unit,
+        }
+        self._apply()
+
+    def _apply(self) -> None:
+        """Take the coordinator's reading if it is on the same scale."""
+        reading = self.coordinator.data.meter_read
+        if reading is None:
+            return
+        if normalise_unit(reading.units) != normalise_unit(self._units):
+            # Storing a value on a different scale would corrupt the long
+            # term statistics, so wait for the reload that recreates the
+            # sensor against the new unit
+            if self._warned_units != reading.units:
+                self._warned_units = reading.units
+                _LOGGER.warning(
+                    "The Glow API changed the meter register unit for "
+                    "resource %s from %s to %s. Ignoring the new reading; "
+                    "reload the integration to rebuild the sensor with the "
+                    "new unit",
+                    self.meter.resource.id,
+                    self._units,
+                    reading.units,
                 )
-            else:
-                _LOGGER.exception("Unexpected exception: %s. Please open an issue", ex)
-
-        # Loop through all resources and create sensors
-        for resource in resources:
-            if resource.classifier in ["electricity.consumption", "gas.consumption"]:
-                usage_sensor = Usage(hass, resource, virtual_entity)
-                entities.append(usage_sensor)
-                # Save the usage sensor as a meter so that the cost sensor can reference it
-                meters[resource.classifier] = usage_sensor
-
-                # Standing and Rate sensors are handled by the coordinator
-                coordinator = TariffCoordinator(hass, resource)
-                standing_sensor = Standing(coordinator, resource, virtual_entity)
-                entities.append(standing_sensor)
-                rate_sensor = Rate(coordinator, resource, virtual_entity)
-                entities.append(rate_sensor)
-
-        # Cost sensors must be created after usage sensors as they reference them as a meter
-        for resource in resources:
-            if resource.classifier == "gas.consumption.cost":
-                cost_sensor = Cost(hass, resource, virtual_entity)
-                cost_sensor.meter = meters["gas.consumption"]
-                entities.append(cost_sensor)
-            elif resource.classifier == "electricity.consumption.cost":
-                cost_sensor = Cost(hass, resource, virtual_entity)
-                cost_sensor.meter = meters["electricity.consumption"]
-                entities.append(cost_sensor)
-
-    # Get data for all entities on initial startup
-    async_add_entities(entities, update_before_add=True)
-
-    return True
-
-
-def supply_type(resource) -> str:
-    """Return supply type."""
-    if "electricity.consumption" in resource.classifier:
-        return "electricity"
-    if "gas.consumption" in resource.classifier:
-        return "gas"
-    _LOGGER.error("Unknown classifier: %s. Please open an issue", resource.classifier)
-    return "unknown"
-
-
-def device_name(resource, virtual_entity) -> str:
-    """Return device name. Includes name of virtual entity if it exists."""
-    supply = supply_type(resource)
-    # First letter of device name should be capitalised
-    if virtual_entity.name is not None:
-        name = f"{virtual_entity.name} smart {supply} meter"
-    else:
-        name = f"Smart {supply} meter"
-    return name
-
-
-async def should_update() -> bool:
-    """Check if time is between 0-5 or 30-35 minutes past the hour."""
-    minutes = datetime.now().minute
-    if (0 <= minutes <= 5) or (30 <= minutes <= 35):
-        return True
-    return False
-
-
-async def daily_data(hass: HomeAssistant, resource) -> float:
-    """Get daily usage from the API."""
-    # If it's before 01:06, we need to fetch yesterday's data
-    # Should only need to be before 00:36 but gas data can be 30 minutes behind electricity data
-    if datetime.now().time() <= time(1, 5):
-        _LOGGER.debug("Fetching yesterday's data")
-        now = datetime.now() - timedelta(days=1)
-    else:
-        now = datetime.now()
-    # Round to the day to set time to 00:00:00
-    t_from = await hass.async_add_executor_job(resource.round, now, "P1D")
-    # Round to the minute
-    t_to = await hass.async_add_executor_job(resource.round, now, "PT1M")
-
-    # Tell Hildebrand to pull latest DCC data
-    try:
-        await hass.async_add_executor_job(resource.catchup)
-        _LOGGER.debug(
-            "Successful GET to https://api.glowmarkt.com/api/v0-1/resource/%s/catchup",
-            resource.id,
-        )
-    except requests.Timeout as ex:
-        _LOGGER.error("Timeout: %s", ex)
-    except requests.exceptions.ConnectionError as ex:
-        _LOGGER.error("Cannot connect: %s", ex)
-    # Can't use the RuntimeError exception from the library as it's not a subclass of Exception
-    except Exception as ex:  # pylint: disable=broad-except
-        if "Request failed" in str(ex):
-            _LOGGER.warning(
-                "Non-200 Status Code. The Glow API may be experiencing issues"
-            )
-        else:
-            _LOGGER.exception("Unexpected exception: %s. Please open an issue", ex)
-
-    try:
-        _LOGGER.debug(
-            "Get readings from %s to %s for %s", t_from, t_to, resource.classifier
-        )
-        readings = await hass.async_add_executor_job(
-            resource.get_readings, t_from, t_to, "P1D", "sum", True
-        )
-        _LOGGER.debug("Successfully got daily usage for resource id %s", resource.id)
-        _LOGGER.debug(
-            "Readings for %s has %s entries", resource.classifier, len(readings)
-        )
-        v = readings[0][1].value
-        if len(readings) > 1:
-            v += readings[1][1].value
-        return v
-    except requests.Timeout as ex:
-        _LOGGER.error("Timeout: %s", ex)
-    except requests.exceptions.ConnectionError as ex:
-        _LOGGER.error("Cannot connect: %s", ex)
-    # Can't use the RuntimeError exception from the library as it's not a subclass of Exception
-    except Exception as ex:  # pylint: disable=broad-except
-        if "Request failed" in str(ex):
-            _LOGGER.warning(
-                "Non-200 Status Code. The Glow API may be experiencing issues"
-            )
-        else:
-            _LOGGER.exception("Unexpected exception: %s. Please open an issue", ex)
-    return None
-
-
-async def tariff_data(hass: HomeAssistant, resource) -> float:
-    """Get tariff data from the API."""
-    try:
-        tariff = await hass.async_add_executor_job(resource.get_tariff)
-        _LOGGER.debug(
-            "Successful GET to https://api.glowmarkt.com/api/v0-1/resource/%s/tariff",
-            resource.id,
-        )
-        return tariff
-    except UnboundLocalError:
-        supply = supply_type(resource)
-        _LOGGER.warning(
-            "No tariff data found for %s meter (id: %s). If you don't see tariff data for this meter in the Bright app, please disable the associated rate and standing charge sensors",
-            supply,
-            resource.id,
-        )
-    except requests.Timeout as ex:
-        _LOGGER.error("Timeout: %s", ex)
-    except requests.exceptions.ConnectionError as ex:
-        _LOGGER.error("Cannot connect: %s", ex)
-    # Can't use the RuntimeError exception from the library as it's not a subclass of Exception
-    except Exception as ex:  # pylint: disable=broad-except
-        if "Request failed" in str(ex):
-            _LOGGER.warning(
-                "Non-200 Status Code. The Glow API may be experiencing issues"
-            )
-        else:
-            _LOGGER.exception("Unexpected exception: %s. Please open an issue", ex)
-    return None
-
-
-class Usage(SensorEntity):
-    """Sensor object for daily usage."""
-
-    _attr_device_class = SensorDeviceClass.ENERGY
-    _attr_has_entity_name = True
-    _attr_name = "Usage (today)"
-    _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
-    _attr_state_class = SensorStateClass.TOTAL_INCREASING
-
-    def __init__(self, hass: HomeAssistant, resource, virtual_entity) -> None:
-        """Initialize the sensor."""
-        self._attr_unique_id = resource.id
-
-        self.hass = hass
-        self.initialised = False
-        self.resource = resource
-        self.virtual_entity = virtual_entity
-
-    @property
-    def device_info(self) -> DeviceInfo:
-        """Return device information."""
-        return DeviceInfo(
-            identifiers={(DOMAIN, self.resource.id)},
-            manufacturer="Hildebrand",
-            model="Glow (DCC)",
-            name=device_name(self.resource, self.virtual_entity),
-        )
-
-    @property
-    def icon(self) -> str | None:
-        """Icon to use in the frontend."""
-        # Only the gas usage sensor needs an icon as the others inherit from their device class
-        if self.resource.classifier == "gas.consumption":
-            return "mdi:fire"
-
-    async def async_update(self) -> None:
-        """Fetch new data for the sensor."""
-        # Get data on initial startup
-        if not self.initialised:
-            value = await daily_data(self.hass, self.resource)
-            if value:
-                self._attr_native_value = round(value, 2)
-                self.initialised = True
-        else:
-            # Only update the sensor if it's between 0-5 or 30-35 minutes past the hour
-            if await should_update():
-                value = await daily_data(self.hass, self.resource)
-                if value:
-                    self._attr_native_value = round(value, 2)
-
-
-class Cost(SensorEntity):
-    """Sensor usage for daily cost."""
-
-    _attr_device_class = SensorDeviceClass.MONETARY
-    _attr_has_entity_name = True
-    _attr_name = "Cost (today)"
-    _attr_native_unit_of_measurement = "GBP"
-    _attr_state_class = SensorStateClass.TOTAL_INCREASING
-
-    def __init__(self, hass: HomeAssistant, resource, virtual_entity) -> None:
-        """Initialize the sensor."""
-        self._attr_unique_id = resource.id
-
-        self.hass = hass
-        self.initialised = False
-        self.meter = None
-        self.resource = resource
-        self.virtual_entity = virtual_entity
-
-    @property
-    def device_info(self) -> DeviceInfo:
-        """Return device information."""
-        return DeviceInfo(
-            # Get the identifier from the meter so that the cost sensors have the same device
-            identifiers={(DOMAIN, self.meter.resource.id)},
-            manufacturer="Hildebrand",
-            model="Glow (DCC)",
-            name=device_name(self.resource, self.virtual_entity),
-        )
-
-    async def async_update(self) -> None:
-        """Fetch new data for the sensor."""
-        if not self.initialised:
-            value = await daily_data(self.hass, self.resource)
-            if value:
-                self._attr_native_value = round(value / 100, 2)
-                self.initialised = True
-        else:
-            # Only update the sensor if it's between 0-5 or 30-35 minutes past the hour
-            if await should_update():
-                value = await daily_data(self.hass, self.resource)
-                if value:
-                    self._attr_native_value = round(value / 100, 2)
-
-
-class TariffCoordinator(DataUpdateCoordinator):
-    """Data update coordinator for the tariff sensors."""
-
-    def __init__(self, hass: HomeAssistant, resource) -> None:
-        """Initialize tariff coordinator."""
-        super().__init__(
-            hass,
-            _LOGGER,
-            # Name of the data. For logging purposes.
-            name="tariff",
-            # Polling interval. Will only be polled if there are subscribers.
-            update_interval=timedelta(minutes=5),
-        )
-
-        self.rate_initialised = False
-        self.standing_initialised = False
-        self.resource = resource
-
-    async def _async_update_data(self):
-        """Fetch data from tariff API endpoint."""
-        # This needs 2 loops to ensure both the rate and the standing sensors get initial values
-        if not self.standing_initialised:
-            if not self.rate_initialised:
-                self.rate_initialised = True
-                return await tariff_data(self.hass, self.resource)
-            self.standing_initialised = True
-            return await tariff_data(self.hass, self.resource)
-        # Only poll when updated data might be available
-        if await should_update():
-            tariff = await tariff_data(self.hass, self.resource)
-            return tariff
-
-
-class Standing(CoordinatorEntity, SensorEntity):
-    """An entity using CoordinatorEntity.
-
-    The CoordinatorEntity class provides:
-      should_poll
-      async_update
-      async_added_to_hass
-      available
-
-    """
-
-    _attr_device_class = SensorDeviceClass.MONETARY
-    _attr_has_entity_name = True
-    _attr_name = "Standing charge"
-    _attr_native_unit_of_measurement = "GBP"
-    _attr_entity_registry_enabled_default = (
-        False  # Don't enable by default as less commonly used
-    )
-
-    def __init__(self, coordinator, resource, virtual_entity) -> None:
-        """Pass coordinator to CoordinatorEntity."""
-        super().__init__(coordinator)
-
-        self._attr_unique_id = resource.id + "-tariff"
-
-        self.resource = resource
-        self.virtual_entity = virtual_entity
+            return
+        self._attr_native_value = reading.value
 
     @callback
     def _handle_coordinator_update(self) -> None:
         """Handle updated data from the coordinator."""
-        if self.coordinator.data:
-            value = (
-                float(self.coordinator.data.current_rates.standing_charge.value) / 100
-            )
-            self._attr_native_value = round(value, 4)
-            self.async_write_ha_state()
-
-    @property
-    def device_info(self) -> DeviceInfo:
-        """Return device information."""
-        return DeviceInfo(
-            identifiers={(DOMAIN, self.resource.id)},
-            manufacturer="Hildebrand",
-            model="Glow (DCC)",
-            name=device_name(self.resource, self.virtual_entity),
-        )
+        self._apply()
+        super()._handle_coordinator_update()
 
 
-class Rate(CoordinatorEntity, SensorEntity):
-    """An entity using CoordinatorEntity.
+class GlowTariffSensor(GlowMeterEntity[GlowMeterCoordinator], SensorEntity):
+    """The tariff currently in effect.
 
-    The CoordinatorEntity class provides:
-      should_poll
-      async_update
-      async_added_to_hass
-      available
-
+    The state is the tariff's name and the full history, sorted oldest
+    first, is exposed through the attributes with rates converted to GBP.
     """
 
-    _attr_device_class = None
-    _attr_has_entity_name = True
-    _attr_icon = (
-        "mdi:cash-multiple"  # Need to provide an icon as doesn't have a device class
-    )
-    _attr_name = "Rate"
-    _attr_native_unit_of_measurement = "GBP/kWh"
-    _attr_entity_registry_enabled_default = (
-        False  # Don't enable by default as less commonly used
-    )
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_translation_key = "tariff"
 
-    def __init__(self, coordinator, resource, virtual_entity) -> None:
-        """Pass coordinator to CoordinatorEntity."""
-        super().__init__(coordinator)
+    def __init__(self, coordinator: GlowMeterCoordinator, meter: GlowMeter) -> None:
+        """Initialize the sensor."""
+        super().__init__(coordinator, meter, f"{meter.cost_resource.id}-tariff-history")
 
-        self._attr_unique_id = resource.id + "-rate"
-
-        self.resource = resource
-        self.virtual_entity = virtual_entity
-
-    @callback
-    def _handle_coordinator_update(self) -> None:
-        """Handle updated data from the coordinator."""
-        if self.coordinator.data:
-            value = float(self.coordinator.data.current_rates.rate.value) / 100
-            self._attr_native_value = round(value, 4)
-            self.async_write_ha_state()
+    def _current(self) -> TariffHistoryEntry | None:
+        """Return the newest tariff that has taken effect."""
+        history = self.coordinator.data.tariff_history
+        if not history:
+            return None
+        now = dt_util.utcnow()
+        current = None
+        for entry in history:
+            if entry.effective_from is None or entry.effective_from <= now:
+                current = entry
+        # If every effective date is in the future, fall back to the newest
+        return current or history[-1]
 
     @property
-    def device_info(self) -> DeviceInfo:
-        """Return device information."""
-        return DeviceInfo(
-            identifiers={(DOMAIN, self.resource.id)},
-            manufacturer="Hildebrand",
-            model="Glow (DCC)",
-            name=device_name(self.resource, self.virtual_entity),
+    def native_value(self) -> str | None:
+        """Return the name of the tariff in effect."""
+        current = self._current()
+        return current.name if current else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return the tariff's rates and the full history."""
+        current = self._current()
+        if current is None:
+            return {}
+        return {
+            "effective_from": current.effective_from,
+            "rate": _scaled(current.rate, 100, 4),
+            "standing_charge": _scaled(current.standing_charge, 100, 4),
+            "history": [
+                {
+                    "name": entry.name,
+                    "effective_from": entry.effective_from,
+                    "rate": _scaled(entry.rate, 100, 4),
+                    "standing_charge": _scaled(entry.standing_charge, 100, 4),
+                }
+                for entry in self.coordinator.data.tariff_history
+            ],
+        }
+
+
+class GlowLastReadingSensor(GlowMeterEntity[GlowMeterCoordinator], SensorEntity):
+    """The time of the newest reading the platform holds for the meter."""
+
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_translation_key = "last_reading"
+
+    def __init__(self, coordinator: GlowMeterCoordinator, meter: GlowMeter) -> None:
+        """Initialize the sensor."""
+        super().__init__(coordinator, meter, f"{meter.resource.id}-last-time")
+        self._attr_extra_state_attributes = {
+            "data_available_from": meter.first_time,
+            "resource_id": meter.resource.id,
+            "classifier": meter.resource.classifier,
+            "description": meter.resource.description,
+        }
+
+    @property
+    def native_value(self) -> datetime | None:
+        """Return the time of the newest reading."""
+        return self.coordinator.data.last_time
+
+
+class GlowMeterPointSensor(CoordinatorEntity[GlowAccountCoordinator], SensorEntity):
+    """A meter point (MPAN/MPRN).
+
+    The state is the meter point number. Verification status, consent
+    expiry and the DCC inventory of the devices behind the meter point are
+    exposed through the attributes.
+    """
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_has_entity_name = True
+
+    def __init__(
+        self, coordinator: GlowAccountCoordinator, meter_point: GlowMeterPoint
+    ) -> None:
+        """Initialize the sensor from the data found during setup."""
+        super().__init__(coordinator)
+        point = meter_point.point
+        self.meter_point = meter_point
+        self._attr_unique_id = f"meterpoint-{point.mpxn}"
+        # The type is missing on some accounts; name those generically
+        self._attr_translation_key = (
+            point.kind if point.kind in ("mpan", "mprn") else "meter_point"
         )
+        self._attr_native_value = point.mpxn
+        # Attach to the meter's device, or a device of its own when the API
+        # can't say which meter the point belongs to
+        if meter_point.meter is not None:
+            self._attr_device_info = meter_point.meter.device_info
+        else:
+            self._attr_device_info = DeviceInfo(
+                identifiers={(DOMAIN, f"meterpoint-{point.mpxn}")},
+                manufacturer=MANUFACTURER,
+                model=MODEL,
+                name=f"Meter point {point.mpxn}",
+            )
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return the consent state and the DCC inventory."""
+        point = self.coordinator.data.meter_points.get(
+            self.meter_point.point.mpxn, self.meter_point.point
+        )
+        return {
+            "type": point.kind.upper(),
+            "verified": point.is_verified,
+            "consent_valid_until": point.valid_until,
+            "inventory": [
+                {
+                    "device_type": entry.get("DeviceType"),
+                    "manufacturer": entry.get("DeviceManufacturer"),
+                    "model": entry.get("DeviceModel"),
+                    "firmware_version": entry.get("DeviceFirmwareVersion"),
+                    "status": entry.get("DeviceStatus"),
+                    "eui": entry.get("EUI"),
+                    "smets_version": entry.get("SmetsVersion"),
+                    "date_commissioned": entry.get("DateCommissioned"),
+                }
+                for entry in self.meter_point.inventory
+            ],
+        }

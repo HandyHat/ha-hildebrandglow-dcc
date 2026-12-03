@@ -1,6 +1,8 @@
 {
-    "name": "Hildebrand Glow (DCC)",
-    "render_readme": true,
-    "country": ["GB"],
-    "homeassistant": "2022.12.0"
-  }
+  "name": "Hildebrand Glow (DCC)",
+  "render_readme": true,
+  "country": [
+    "GB"
+  ],
+  "homeassistant": "2025.8.0"
+}

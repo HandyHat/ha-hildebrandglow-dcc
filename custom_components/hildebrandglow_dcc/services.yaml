@@ -1,0 +1,9 @@
+catchup:
+  target:
+    entity:
+      integration: hildebrandglow_dcc
+
+clear_cache:
+  target:
+    entity:
+      integration: hildebrandglow_dcc

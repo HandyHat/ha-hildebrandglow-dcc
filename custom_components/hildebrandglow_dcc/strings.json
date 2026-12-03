@@ -1,7 +1,9 @@
 {
   "config": {
     "abort": {
-      "already_configured": "[%key:common::config_flow::abort::already_configured_device%]"
+      "already_configured": "[%key:common::config_flow::abort::already_configured_account%]",
+      "reauth_successful": "[%key:common::config_flow::abort::reauth_successful%]",
+      "reconfigure_successful": "[%key:common::config_flow::abort::reconfigure_successful%]"
     },
     "error": {
       "cannot_connect": "[%key:common::config_flow::error::cannot_connect%]",
@@ -11,12 +13,139 @@
     },
     "step": {
       "user": {
+        "title": "Hildebrand Glow (DCC) API access",
+        "description": "Sign in with the email address and password of your Bright app account.",
         "data": {
-          "password": "[%key:common::config_flow::data::password%]",
-          "username": "[%key:common::config_flow::data::email%]"
+          "username": "[%key:common::config_flow::data::email%]",
+          "password": "[%key:common::config_flow::data::password%]"
         },
-        "title": "Hildebrand Glow (DCC) API access"
+        "data_description": {
+          "username": "The email address you use to sign in to the Bright app.",
+          "password": "The password you use to sign in to the Bright app."
+        }
+      },
+      "reauth_confirm": {
+        "title": "Reauthenticate Hildebrand Glow (DCC)",
+        "description": "The Glow API rejected the stored credentials for {username}. Please enter the password again.",
+        "data": {
+          "password": "[%key:common::config_flow::data::password%]"
+        },
+        "data_description": {
+          "password": "The password you use to sign in to the Bright app."
+        }
+      },
+      "reconfigure": {
+        "title": "Update the Bright password",
+        "description": "Enter the new password for {username}.",
+        "data": {
+          "password": "[%key:common::config_flow::data::password%]"
+        },
+        "data_description": {
+          "password": "The password you use to sign in to the Bright app."
+        }
       }
+    }
+  },
+  "options": {
+    "error": {
+      "mqtt_not_configured": "Set up Home Assistant's MQTT integration before switching to the MQTT feed.",
+      "invalid_topic_prefix": "The topic prefix can't be empty or contain the + or # wildcards."
+    },
+    "step": {
+      "init": {
+        "title": "Real-time data source",
+        "description": "Choose where the live power, meter register, today's usage and tariff readings come from. With the MQTT feed, your Glow IHD or Glow Stick publishes them to your MQTT broker every few seconds instead of the integration polling the Glow API. Today's cost, export, tariff history and the diagnostic sensors still come from the API.",
+        "data": {
+          "mqtt_enabled": "Use the MQTT feed",
+          "mqtt_topic_prefix": "Topic prefix"
+        },
+        "data_description": {
+          "mqtt_enabled": "Requires Home Assistant's MQTT integration, connected to the broker your Glow hardware publishes to.",
+          "mqtt_topic_prefix": "The prefix the hardware publishes under. The default is glow, giving topics such as glow/DEVICE_ID/SENSOR/electricitymeter."
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "usage": {
+        "name": "Usage (today)"
+      },
+      "gas_usage": {
+        "name": "Usage (today)"
+      },
+      "cost": {
+        "name": "Cost (today)"
+      },
+      "export": {
+        "name": "Export (today)"
+      },
+      "standing_charge": {
+        "name": "Standing charge"
+      },
+      "rate": {
+        "name": "Rate"
+      },
+      "power": {
+        "name": "Power (now)"
+      },
+      "meter_reading": {
+        "name": "Meter reading"
+      },
+      "export_meter_reading": {
+        "name": "Export meter reading"
+      },
+      "tariff": {
+        "name": "Tariff"
+      },
+      "last_reading": {
+        "name": "Last reading"
+      },
+      "mpan": {
+        "name": "Meter point (MPAN)"
+      },
+      "mprn": {
+        "name": "Meter point (MPRN)"
+      },
+      "meter_point": {
+        "name": "Meter point"
+      }
+    }
+  },
+  "exceptions": {
+    "auth_failed": {
+      "message": "The Glow API rejected the stored credentials."
+    },
+    "setup_failed": {
+      "message": "Could not complete {step} with the Glow API: {error}"
+    },
+    "mqtt_unavailable": {
+      "message": "The MQTT feed is switched on, but Home Assistant's MQTT integration is not available."
+    },
+    "update_failed": {
+      "message": "Could not fetch data for {name} from the Glow API: {error}"
+    },
+    "not_loaded": {
+      "message": "No Hildebrand Glow (DCC) account is loaded."
+    },
+    "unknown_device": {
+      "message": "Unknown device {device_id}."
+    },
+    "no_meters": {
+      "message": "No Hildebrand Glow meters found for the selected devices."
+    },
+    "action_failed": {
+      "message": "{action} failed for {count} resource(s): {resources}"
+    }
+  },
+  "services": {
+    "catchup": {
+      "name": "Catch up",
+      "description": "Asks the Glow platform to pull the latest available readings from the DCC, then refreshes the meter's sensors. Leave the target empty to cover every meter on the account."
+    },
+    "clear_cache": {
+      "name": "Clear cache",
+      "description": "Drops the Glow platform's cached data for the meter so the next request is answered from the underlying data, then refreshes the meter's sensors. Useful when readings look stale or wrong. Leave the target empty to cover every meter on the account."
     }
   }
 }
