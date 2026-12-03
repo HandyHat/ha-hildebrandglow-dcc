@@ -88,7 +88,13 @@ def _targets(
             device_ids.add(entity.device_id)
 
     registry = dr.async_get(hass)
-    by_id = {entry.entry_id: entry for entry in entries}
+    # Which of our loaded entries own each device. Asked of the registry
+    # rather than read from DeviceEntry.config_entries, which is deprecated
+    # (a device now belongs to one config entry) and removed in 2027.10.
+    owners: dict[str, list[GlowConfigEntry]] = {}
+    for entry in entries:
+        for owned in dr.async_entries_for_config_entry(registry, entry.entry_id):
+            owners.setdefault(owned.id, []).append(entry)
     targets: list[tuple[GlowConfigEntry, GlowMeter]] = []
     for device_id in device_ids:
         device = registry.async_get(device_id)
@@ -101,10 +107,7 @@ def _targets(
         identifiers = {
             identifier for domain, identifier in device.identifiers if domain == DOMAIN
         }
-        for entry_id in device.config_entries:
-            entry = by_id.get(entry_id)
-            if entry is None:
-                continue
+        for entry in owners.get(device_id, []):
             # Meter devices are identified by their resource ID; other
             # devices, such as gateways, have no meter to act on
             targets.extend(
